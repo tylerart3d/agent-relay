@@ -32,6 +32,8 @@ pub struct FleetService {
     discovered_hosts: RwLock<Vec<HostConfig>>,
     discovered_hosts_path: PathBuf,
     last_discovery: Mutex<Option<Instant>>,
+    /// Tailnet name -> Tailscale IPv4, refreshed with discovery.
+    tailscale_names: RwLock<HashMap<String, std::net::Ipv4Addr>>,
     throughput_history: Mutex<HashMap<String, VecDeque<ThroughputSample>>>,
     route_choices: Mutex<HashMap<String, String>>,
     pub(crate) admissions: Arc<crate::admission::Admissions>,
@@ -287,6 +289,7 @@ impl FleetService {
             discovered_hosts: RwLock::new(discovered_hosts),
             discovered_hosts_path: discovery::path(&config_dir),
             last_discovery: Mutex::new(None),
+            tailscale_names: RwLock::new(HashMap::new()),
             throughput_history: Mutex::new(HashMap::new()),
         })
     }
@@ -378,7 +381,8 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/control/{action}",
-            host.address, self.config.peer_api_port
+            self.peer_address(&host),
+            self.config.peer_api_port
         ))
     }
 
@@ -392,7 +396,9 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/proxy/{}",
-            host.address, self.config.peer_api_port, path_and_query
+            self.peer_address(&host),
+            self.config.peer_api_port,
+            path_and_query
         ))
     }
 
@@ -407,7 +413,7 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/comfy/{}/{}",
-            host.address,
+            self.peer_address(&host),
             self.config.peer_api_port,
             urlencoding::encode(model_id),
             path_and_query.trim_start_matches('/')
@@ -425,7 +431,7 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/worker/{}/{}",
-            host.address,
+            self.peer_address(&host),
             self.config.peer_api_port,
             urlencoding::encode(model_id),
             path_and_query.trim_start_matches('/')
@@ -443,7 +449,7 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/voice/{}/{}",
-            host.address,
+            self.peer_address(&host),
             self.config.peer_api_port,
             urlencoding::encode(model_id),
             action
@@ -456,7 +462,8 @@ impl FleetService {
             .ok_or_else(|| format!("unknown fleet host: {host_id}"))?;
         Ok(format!(
             "http://{}:{}/api/v1/{path}",
-            host.address, self.config.peer_api_port
+            self.peer_address(&host),
+            self.config.peer_api_port
         ))
     }
 
@@ -837,6 +844,19 @@ impl FleetService {
         )
     }
 
+    /// Address used to reach a peer. Tailnet names resolve through Tailscale,
+    /// because peer APIs bind only to Tailscale addresses and system DNS may
+    /// return a LAN address for the same name.
+    fn peer_address(&self, host: &HostConfig) -> String {
+        discovery::resolve_peer_address(
+            &host.address,
+            &self
+                .tailscale_names
+                .read()
+                .expect("tailscale names poisoned"),
+        )
+    }
+
     fn host_config(&self, host_id: &str) -> Option<HostConfig> {
         self.host_configs()
             .into_iter()
@@ -856,19 +876,24 @@ impl FleetService {
         if !should_scan {
             return;
         }
-        let discovered = match discovery::scan(
-            &self.client,
-            self.config.peer_api_port,
-            &self.config.local_host_id,
-        )
-        .await
-        {
-            Ok(discovered) => discovered,
+        let peers = match discovery::read_tailscale_peers().await {
+            Ok(peers) => peers,
             Err(error) => {
                 eprintln!("Agent Relay discovery unavailable: {error}");
                 return;
             }
         };
+        *self
+            .tailscale_names
+            .write()
+            .expect("tailscale names poisoned") = discovery::tailscale_name_table(&peers);
+        let discovered = discovery::scan(
+            &self.client,
+            self.config.peer_api_port,
+            &self.config.local_host_id,
+            peers,
+        )
+        .await;
         if discovered.is_empty() {
             return;
         }
@@ -910,7 +935,8 @@ impl FleetService {
     async fn poll_peer(&self, host: &HostConfig, previous: &FleetSnapshot) -> HostStatus {
         let endpoint = format!(
             "http://{}:{}/api/v1/status?voice=true",
-            host.address, self.config.peer_api_port
+            self.peer_address(host),
+            self.config.peer_api_port
         );
         let cached = previous.hosts.iter().find(|status| status.id == host.id);
 
@@ -1434,6 +1460,30 @@ mod tests {
                 .peer_comfy_endpoint("air-m4", "Comfy Workflow", "history/job-1?x=1")
                 .expect("endpoint"),
             "http://air-m4:38473/api/v1/comfy/Comfy%20Workflow/history/job-1?x=1"
+        );
+    }
+
+    #[test]
+    fn peer_endpoints_use_the_tailscale_address_for_tailnet_names() {
+        let mut config = FleetConfig::defaults("GPU Workstation");
+        config.hosts.push(host());
+        let service = FleetService::new(config, PathBuf::from("config")).expect("service");
+        service
+            .tailscale_names
+            .write()
+            .unwrap()
+            .insert("air-m4".into(), "100.64.0.7".parse().unwrap());
+        assert_eq!(
+            service
+                .peer_proxy_endpoint("air-m4", "v1/models")
+                .expect("endpoint"),
+            "http://100.64.0.7:38473/api/v1/proxy/v1/models"
+        );
+        assert_eq!(
+            service
+                .peer_control_endpoint("air-m4", "load")
+                .expect("endpoint"),
+            "http://100.64.0.7:38473/api/v1/control/load"
         );
     }
 }

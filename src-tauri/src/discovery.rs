@@ -25,7 +25,7 @@ struct TailscaleStatus {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct TailscalePeer {
+pub struct TailscalePeer {
     #[serde(rename = "DNSName", default)]
     dns_name: String,
     #[serde(rename = "HostName", default)]
@@ -57,14 +57,55 @@ pub fn path(config_dir: &Path) -> PathBuf {
     config_dir.join(DISCOVERED_HOSTS_FILE_NAME)
 }
 
+/// Tailscale peer inventory from `tailscale status --json`.
+pub async fn read_tailscale_peers() -> Result<Vec<TailscalePeer>, String> {
+    tokio::task::spawn_blocking(tailscale_peers)
+        .await
+        .map_err(|error| format!("Tailscale discovery task failed: {error}"))?
+}
+
+/// Maps each peer's host name, MagicDNS name, and its first label to the
+/// peer's Tailscale IPv4 address. Peer APIs listen only on Tailscale
+/// addresses, and system DNS can resolve the same names to LAN addresses
+/// (for example when tailscaled cannot take over the macOS resolver).
+pub fn tailscale_name_table(peers: &[TailscalePeer]) -> HashMap<String, Ipv4Addr> {
+    let mut names = HashMap::new();
+    for peer in peers {
+        let Some(address) = peer
+            .addresses
+            .iter()
+            .find_map(|value| value.parse::<Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        let dns_name = peer.dns_name.trim_end_matches('.').to_ascii_lowercase();
+        let short_name = dns_name.split('.').next().unwrap_or_default().to_owned();
+        for name in [peer.host_name.to_ascii_lowercase(), dns_name, short_name] {
+            if !name.trim().is_empty() {
+                names.entry(name).or_insert(address);
+            }
+        }
+    }
+    names
+}
+
+/// Returns the Tailscale address for a configured peer name, or the
+/// configured address unchanged when it is an IP literal or not a tailnet name.
+pub fn resolve_peer_address(address: &str, names: &HashMap<String, Ipv4Addr>) -> String {
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return address.to_owned();
+    }
+    names
+        .get(&address.trim_end_matches('.').to_ascii_lowercase())
+        .map_or_else(|| address.to_owned(), Ipv4Addr::to_string)
+}
+
 pub async fn scan(
     client: &reqwest::Client,
     peer_api_port: u16,
     local_host_id: &str,
-) -> Result<Vec<HostConfig>, String> {
-    let peers = tokio::task::spawn_blocking(tailscale_peers)
-        .await
-        .map_err(|error| format!("Tailscale discovery task failed: {error}"))??;
+    peers: Vec<TailscalePeer>,
+) -> Vec<HostConfig> {
     let probes = peers
         .into_iter()
         .filter(|peer| peer.online)
@@ -84,7 +125,7 @@ pub async fn scan(
     let mut seen = HashSet::new();
     discovered.retain(|host| seen.insert(host.id.clone()));
     discovered.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(discovered)
+    discovered
 }
 
 async fn probe_peer(
@@ -191,6 +232,39 @@ mod tests {
         assert!(peer.online);
         assert_eq!(peer.host_name, "mini");
         assert_eq!(peer.addresses[0], "100.64.0.42");
+    }
+
+    #[test]
+    fn peer_names_resolve_to_tailscale_addresses_not_system_dns() {
+        let status: TailscaleStatus = serde_json::from_str(
+            r#"{
+              "Peer": {
+                "a": {"DNSName": "m1-pro.example.ts.net.", "HostName": "M1-Pro",
+                      "TailscaleIPs": ["fd7a:115c:a1e0::2", "100.64.0.7"], "Online": true},
+                "b": {"DNSName": "workstation.example.ts.net.", "HostName": "WORKSTATION",
+                      "TailscaleIPs": ["100.64.0.9"], "Online": false},
+                "c": {"DNSName": "", "HostName": "ipv6-only",
+                      "TailscaleIPs": ["fd7a:115c:a1e0::3"], "Online": true}
+              }
+            }"#,
+        )
+        .unwrap();
+        let peers = status.peers.into_values().collect::<Vec<_>>();
+        let names = tailscale_name_table(&peers);
+        for name in [
+            "m1-pro",
+            "M1-PRO",
+            "m1-pro.example.ts.net",
+            "m1-pro.example.ts.net.",
+        ] {
+            assert_eq!(resolve_peer_address(name, &names), "100.64.0.7", "{name}");
+        }
+        // Offline peers still resolve, so their poll reports the real failure.
+        assert_eq!(resolve_peer_address("workstation", &names), "100.64.0.9");
+        // Literals and names outside the tailnet are used as configured.
+        assert_eq!(resolve_peer_address("192.168.1.10", &names), "192.168.1.10");
+        assert_eq!(resolve_peer_address("studio.lan", &names), "studio.lan");
+        assert_eq!(resolve_peer_address("ipv6-only", &names), "ipv6-only");
     }
 
     #[test]
