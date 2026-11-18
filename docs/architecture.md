@@ -84,10 +84,15 @@ it does not attach to, transfer, or archive harness conversations.
 See [Auto routing](auto-routing.md) for configuration and compatibility rules.
 Policy belongs to the initiating Relay instance; machine availability belongs to
 and persists on the target host. A shared ordered approval list can be overridden
-per client. Existing clients default to Pinned. Auto can cold-start on idle hosts,
-but cannot evict another loaded foreground profile. Target-side lifecycle locks
-serialize readiness and active-request registration. Off prevents future
-admissions without cancelling existing streams or unloading memory.
+per client. Existing clients default to Manual (`pinned`). Auto can cold-start on
+idle hosts. It cannot evict a foreground profile a user or a direct request
+loaded; it may replace a model that Auto itself loaded once that model has served
+nothing for five minutes (`AUTO_SWAP_IDLE`), so an agent pausing between steps
+keeps its model. Target-side lifecycle locks serialize readiness and
+active-request registration. Off prevents future admissions without cancelling
+existing streams, then unloads the machine's models once admitted work finishes.
+Switching back On first cancels that release. A harness launched from Relay in
+Auto starts loading its first eligible model at launch, under the same rules.
 
 Context admission uses a text-token estimate rather than the UTF-8 byte upper
 bound: three ASCII characters per token, non-ASCII byte reservations, tool-schema

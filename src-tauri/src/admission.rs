@@ -12,7 +12,18 @@ pub(crate) struct Admissions(Mutex<AdmissionState>);
 struct AdmissionState {
     entries: HashMap<String, Entry>,
     reclaims: HashMap<String, String>,
+    /// The model Auto loaded here; any other load clears it.
+    auto_model: Option<String>,
+    last_active: Option<Instant>,
 }
+
+/// How long an Auto-loaded model must go without requests before another
+/// harness's Auto choice may replace it. An agent pausing between steps keeps
+/// its model and prompt cache.
+#[cfg(not(test))]
+pub(crate) const AUTO_SWAP_IDLE: Duration = Duration::from_secs(300);
+#[cfg(test)]
+pub(crate) const AUTO_SWAP_IDLE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReclaimStatus {
@@ -20,6 +31,10 @@ pub struct ReclaimStatus {
     pub target: Option<String>,
     pub active_requests: u32,
     pub reserved: bool,
+    /// The loaded model was started by Auto and has served nothing for
+    /// `AUTO_SWAP_IDLE`: another harness's Auto choice may replace it.
+    #[serde(default)]
+    pub auto_idle: bool,
 }
 
 pub(crate) struct ReclaimLease {
@@ -269,7 +284,44 @@ impl Admissions {
             target: state.reclaims.values().next().cloned(),
             reserved: state.blocks_background(),
             models,
+            auto_idle: false,
         }
+    }
+
+    /// Record who owns the loaded model: `Some` after an Auto cold start,
+    /// `None` after any other load, which makes the model block Auto.
+    pub(crate) fn set_auto_loaded(&self, model: Option<&str>) {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.auto_model = model.map(str::to_owned);
+        state.last_active = Some(Instant::now());
+    }
+
+    /// No reservation, admitted request, or reclaim is outstanding.
+    pub(crate) fn is_idle(&self) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state.entries.is_empty() && state.reclaims.is_empty()
+    }
+
+    pub(crate) fn mark_active(&self) {
+        self.0.lock().expect("admissions poisoned").last_active = Some(Instant::now());
+    }
+
+    /// True when `loaded` was started by Auto, nothing is running or reserved,
+    /// and it has been idle for `AUTO_SWAP_IDLE`.
+    pub(crate) fn auto_idle(&self, loaded: Option<&str>, active_requests: u32) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let Some(loaded) = loaded else {
+            return false;
+        };
+        state.auto_model.as_deref() == Some(loaded)
+            && active_requests == 0
+            && state.reclaims.is_empty()
+            && !state.entries.values().any(|e| e.model == loaded)
+            && state
+                .last_active
+                .is_some_and(|at| at.elapsed() >= AUTO_SWAP_IDLE)
     }
 
     pub(crate) fn release_pending(&self, token: &str) {
@@ -462,6 +514,40 @@ mod tests {
 #[cfg(test)]
 mod reclaim_tests {
     use super::*;
+
+    #[test]
+    fn only_an_auto_loaded_model_idle_for_the_grace_period_is_swappable() {
+        let pool = Arc::new(Admissions::default());
+        // Nothing Auto-loaded: a user's model is never swappable.
+        assert!(!pool.auto_idle(Some("qwen"), 0));
+        pool.set_auto_loaded(Some("qwen"));
+        assert!(!pool.auto_idle(Some("qwen"), 0), "grace period not over");
+        std::thread::sleep(AUTO_SWAP_IDLE + Duration::from_millis(20));
+        assert!(pool.auto_idle(Some("qwen"), 0));
+        assert!(
+            !pool.auto_idle(Some("qwen"), 1),
+            "running requests block a swap"
+        );
+        assert!(
+            !pool.auto_idle(Some("other"), 0),
+            "a different loaded model is not Auto's"
+        );
+        // A reservation for the model, or new activity, keeps it.
+        let lease = pool.reserve("qwen", 1, 0).unwrap();
+        assert!(!pool.auto_idle(Some("qwen"), 0));
+        drop(lease);
+        pool.mark_active();
+        assert!(
+            !pool.auto_idle(Some("qwen"), 0),
+            "activity restarts the grace period"
+        );
+        std::thread::sleep(AUTO_SWAP_IDLE + Duration::from_millis(20));
+        assert!(pool.auto_idle(Some("qwen"), 0));
+        // Any other load takes ownership.
+        pool.set_auto_loaded(None);
+        std::thread::sleep(AUTO_SWAP_IDLE + Duration::from_millis(20));
+        assert!(!pool.auto_idle(Some("qwen"), 0));
+    }
     #[test]
     fn drain_blocks_new_work_but_keeps_existing_six_pages_alive() {
         let pool = Arc::new(Admissions::default());

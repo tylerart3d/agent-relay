@@ -775,7 +775,11 @@ async fn set_availability(
     State(state): State<PeerServerState>,
     Json(request): Json<AvailabilityRequest>,
 ) -> Response {
-    match state.llama_swap.set_available(request.available).await {
+    match state
+        .llama_swap
+        .switch_availability(request.available)
+        .await
+    {
         Ok(()) => Json(serde_json::json!({"available": request.available})).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     }

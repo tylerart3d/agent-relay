@@ -196,6 +196,24 @@ impl FleetService {
         Ok(token.into())
     }
 
+    /// Ask a peer to load an Auto model now, under its own Auto admission rules.
+    pub(crate) async fn prepare_peer_auto(
+        &self,
+        host_id: &str,
+        model_id: &str,
+    ) -> Result<(), String> {
+        self.control_client
+            .post(self.peer_control_endpoint(host_id, "prepare-auto")?)
+            .json(&serde_json::json!({"model_id": model_id}))
+            .timeout(PEER_LOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) async fn release_peer_auto(&self, host: &str, token: &str) {
         if let Ok(endpoint) = self.peer_control_endpoint(host, "release-auto") {
             let _ = self
@@ -341,6 +359,9 @@ impl FleetService {
             models.sort();
             models.dedup();
             local.reclaim = self.admissions.snapshot(models);
+            local.reclaim.auto_idle = self
+                .admissions
+                .auto_idle(local.loaded_model_id.as_deref(), local.active_requests);
             local.reclaim.reserved |= !local.reclaim.models.is_empty()
                 && local.loaded_model_id.as_ref().is_some_and(|id| {
                     !local.reclaim.models.contains(id)

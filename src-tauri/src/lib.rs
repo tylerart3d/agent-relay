@@ -96,7 +96,7 @@ async fn set_host_availability(
     llama_swap: tauri::State<'_, SharedLlamaSwapSupervisor>,
 ) -> Result<(), String> {
     if fleet.is_local_host(&host_id) {
-        llama_swap.set_available(available).await
+        llama_swap.switch_availability(available).await
     } else {
         fleet.request_peer_availability(&host_id, available).await
     }
@@ -903,6 +903,7 @@ fn launch_cli(
     client: String,
     directory: Option<String>,
     fleet: tauri::State<'_, SharedFleetService>,
+    llama_swap: tauri::State<'_, SharedLlamaSwapSupervisor>,
     hermes: tauri::State<'_, SharedHermesIntegration>,
     opencode: tauri::State<'_, SharedOpenCodeIntegration>,
     harnesses: tauri::State<'_, SharedLocalHarnessIntegrations>,
@@ -1043,23 +1044,49 @@ fn launch_cli(
     }
 
     if matches!(harness, terminal::CliHarness::Codex) {
-        return terminal::launch_codex(
+        terminal::launch_codex(
             directory.as_deref(),
             local_harness::model_context_window(&snapshot, selected_model),
             &local_harness::write_codex_catalog(&snapshot, selected_model)?,
-        );
+        )?;
+    } else {
+        let executable = if matches!(harness, terminal::CliHarness::Hermes) {
+            hermes.executable_path()
+        } else {
+            terminal::resolve_executable(harness)?
+        };
+        let environment = if matches!(harness, terminal::CliHarness::Copilot) {
+            copilot_terminal_environment(selected_model, &snapshot.proxy_endpoint)
+        } else {
+            vec![]
+        };
+        terminal::launch_in_directory(harness, &executable, &environment, directory.as_deref())?;
     }
-    let executable = if matches!(harness, terminal::CliHarness::Hermes) {
-        hermes.executable_path()
-    } else {
-        terminal::resolve_executable(harness)?
-    };
-    let environment = if matches!(harness, terminal::CliHarness::Copilot) {
-        copilot_terminal_environment(selected_model, &snapshot.proxy_endpoint)
-    } else {
-        vec![]
-    };
-    terminal::launch_in_directory(harness, &executable, &environment, directory.as_deref())
+    if let Some(seed) = auto_seed {
+        warm_auto_model(seed, fleet.inner().clone(), llama_swap.inner().clone());
+    }
+    Ok(())
+}
+
+/// A harness launched from Relay in Auto starts loading its first model now,
+/// under the host's normal Auto rules (On, idle or swappable, GPU not busy),
+/// instead of on its first request. Failures only mean the first request loads it.
+fn warm_auto_model(seed: String, fleet: SharedFleetService, llama_swap: SharedLlamaSwapSupervisor) {
+    tauri::async_runtime::spawn(async move {
+        let Some((host_id, model_id)) = seed.split_once('/') else {
+            return;
+        };
+        let result = if fleet.is_local_host(host_id) {
+            llama_swap
+                .prepare_auto(model_id, "v1/chat/completions")
+                .await
+        } else {
+            fleet.prepare_peer_auto(host_id, model_id).await
+        };
+        if let Err(error) = result {
+            eprintln!("Auto model was not loaded at launch: {error}");
+        }
+    });
 }
 
 fn selected_cli_model(snapshot: &FleetSnapshot, harness: terminal::CliHarness) -> Option<&str> {

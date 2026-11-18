@@ -417,14 +417,19 @@ fn candidate_rank(
     if host.reclaim.models.contains(&model_id.to_owned()) && host.reclaim.reserved {
         return Err("background model reserved for interactive use".into());
     }
+    // Another harness's Auto model, idle for AUTO_SWAP_IDLE; the host re-checks
+    // under its lifecycle lock before replacing it. A user-loaded model never is.
+    let auto_swappable =
+        host.routing_version >= 4 && host.reclaim.auto_idle && host.active_requests == 0 && !loaded;
     if !loaded
         && !background_only
         && !reclaimable
+        && !auto_swappable
         && (host.loaded_model_id.is_some() || host.active_requests != 0)
     {
         return Err("machine occupied; Auto will not replace its model".into());
     }
-    let tier = if reclaimable {
+    let tier = if reclaimable || auto_swappable {
         2 // Background reclamation competes with cold starts after free loaded slots.
     } else if loaded && host.active_requests >= model.parallel_slots.unwrap_or(1).max(1) {
         3 // Busy resident work must not outrank an idle cold-start candidate.
@@ -735,6 +740,29 @@ mod tests {
             context: 65536,
         };
         (config, snapshot, needs)
+    }
+
+    #[test]
+    fn auto_replaces_only_an_idle_auto_loaded_model() {
+        let (config, mut snapshot, needs) = fixture();
+        snapshot.hosts.retain(|h| h.id == "desktop");
+        let desktop = &mut snapshot.hosts[0];
+        desktop.routing_version = 4;
+        desktop.connection = ConnectionState::Online;
+        let mut other = desktop.models[0].clone();
+        other.id = "gemma".into();
+        desktop.models.push(other);
+        desktop.loaded_model_id = Some("gemma".into());
+        // A model the user loaded, or one still in its grace period, blocks Auto.
+        assert!(candidates(&config, "hermes", &snapshot, &needs, None).is_empty());
+        snapshot.hosts[0].reclaim.auto_idle = true;
+        assert_eq!(
+            candidates(&config, "hermes", &snapshot, &needs, None),
+            ["desktop/qwen"]
+        );
+        // Requests in flight always block, whatever the flag says.
+        snapshot.hosts[0].active_requests = 1;
+        assert!(candidates(&config, "hermes", &snapshot, &needs, None).is_empty());
     }
 
     fn manual_fixture() -> FleetSnapshot {

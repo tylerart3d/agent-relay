@@ -102,7 +102,15 @@ fabricates progress messages.
 
 Cold starts require no foreground model (including one still starting) and no
 active foreground requests on the target. CPU embedding services may continue
-alongside the new model. The target checks again under its lifecycle lock. Auto never evicts an ordinary foreground model; the opt-in background exception below drains safely first. It may try another candidate after a readiness
+alongside the new model. The target checks again under its lifecycle lock. Auto never evicts a foreground model a user or a direct request loaded; the opt-in background exception below drains safely first.
+One exception: a model that Auto itself cold-started becomes replaceable after
+five minutes with no requests, reservations or reclaims. The target advertises
+this as `reclaim.auto_idle`; the initiator ranks such a host with cold starts,
+and the target re-checks ownership and idleness under its lifecycle lock before
+replacing it. Any explicit, manual or direct load takes ownership back. A harness
+launched from Relay in Auto asks its first candidate to prepare its model at
+launch (`control/prepare-auto` for a peer); failure only means the first request
+loads it. It may try another candidate after a readiness
 failure, before submitting inference. Once it sends the prompt, Relay does not
 automatically replay a failed or partially streamed response. Streaming remains
 unbuffered. An empty or exhausted candidate list returns HTTP 503 with
@@ -138,8 +146,8 @@ but do not currently collect their own GPU-utilization counters.
 
 The **On/Off** switch beside each host persists on that host. Off blocks new
 inference and model loads, including forced CLI loads. Already admitted work
-finishes normally; switching off does not unload its model. Unload remains an
-explicit action. A second Relay GUI can change the switch remotely. There is no
+finishes normally; once it has, the host unloads its models to free memory.
+Nothing is cancelled. Switching back On before then keeps the model loaded. A second Relay GUI can change the switch remotely. There is no
 availability mutation in `agentrelayctl` or the loopback management API.
 
 This is an operator workflow boundary, not authorization against malicious code:

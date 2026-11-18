@@ -96,6 +96,7 @@ pub(crate) async fn execute(app: tauri::AppHandle, request: Request) -> Result<V
             client,
             Some(directory),
             fleet,
+            llama,
             hermes,
             opencode,
             harnesses,

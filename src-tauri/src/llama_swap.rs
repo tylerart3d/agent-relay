@@ -84,6 +84,12 @@ const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const FOREGROUND_RELEASE_AFTER: Duration = Duration::from_secs(180);
 #[cfg(test)]
 const FOREGROUND_RELEASE_AFTER: Duration = Duration::from_millis(300);
+/// Off releases memory only after admitted work finishes; it never cancels.
+#[cfg(not(test))]
+const OFF_RELEASE_POLL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const OFF_RELEASE_POLL: Duration = Duration::from_millis(20);
+const OFF_RELEASE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 /// Background demand with no refusal for this long is treated as gone.
 const BACKGROUND_DEMAND_STALE: Duration = Duration::from_secs(120);
 
@@ -262,6 +268,46 @@ impl LlamaSwapSupervisor {
         self.load_model_with_context(model_id, force, None).await
     }
 
+    /// After the machine is switched Off, free its memory once running work
+    /// finishes. Nothing is cancelled. Returns false when the machine is switched
+    /// back On first, true once nothing is loaded.
+    pub(crate) async fn release_when_off(self: Arc<Self>) -> Result<bool, String> {
+        let deadline = Instant::now() + OFF_RELEASE_TIMEOUT;
+        loop {
+            if self.fleet.local_peer_status().available {
+                return Ok(false);
+            }
+            if self.active_count() == 0 && self.admissions.is_idle() {
+                let outcome = self.unload_models(false).await?;
+                if outcome.state != ControlState::Conflict {
+                    return Ok(true);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("Machine stayed busy; its model was left loaded".into());
+            }
+            tokio::time::sleep(OFF_RELEASE_POLL).await;
+        }
+    }
+
+    /// Switch the machine On or Off. Off also frees memory in the background
+    /// once running requests finish.
+    pub(crate) async fn switch_availability(
+        self: &Arc<Self>,
+        available: bool,
+    ) -> Result<(), String> {
+        self.set_available(available).await?;
+        if !available {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = this.release_when_off().await {
+                    eprintln!("Off did not free memory: {error}");
+                }
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) async fn set_available(&self, available: bool) -> Result<(), String> {
         // Publish immediately: already admitted work may finish, but queued admissions
         // must see Off when they obtain the lifecycle lock. No runtime is cancelled.
@@ -279,6 +325,7 @@ impl LlamaSwapSupervisor {
         model: &str,
     ) -> Result<crate::admission::SlotLease, String> {
         let models = self.background_models()?;
+        self.admissions.mark_active();
         self.admissions
             .track_checked(model, models.iter().any(|m| m == model), !models.is_empty())
     }
@@ -544,8 +591,15 @@ impl LlamaSwapSupervisor {
                     .target
                     .as_deref()
                     == Some(model_id);
-            let replaceable =
-                |id: &str| cpu_embedding(id) || (may_reclaim && background.iter().any(|m| m == id));
+            // Another harness's Auto model that has been idle for AUTO_SWAP_IDLE.
+            let auto_idle = self
+                .admissions
+                .auto_idle(host.loaded_model_id.as_deref(), self.active_count());
+            let replaceable = |id: &str| {
+                cpu_embedding(id)
+                    || (may_reclaim && background.iter().any(|m| m == id))
+                    || (auto_idle && host.loaded_model_id.as_deref() == Some(id))
+            };
             // Fail closed if native slot activity cannot be verified. Check again under
             // the lifecycle lock immediately before any background model is unloaded.
             for r in &running.running {
@@ -594,6 +648,11 @@ impl LlamaSwapSupervisor {
             let outcome = this.load_model_inner(&model, false, None, false).await?;
             if outcome.state == ControlState::Conflict {
                 return Err(outcome.message);
+            }
+            if auto {
+                this.admissions.set_auto_loaded(Some(&model));
+            } else {
+                this.admissions.set_auto_loaded(None);
             }
             let endpoint = this
                 .ready_model_endpoint(&model, &path)
@@ -724,7 +783,23 @@ impl LlamaSwapSupervisor {
             .load_model_inner(model_id, force, context_window, false)
             .await;
         self.record_lifecycle("load", Some(model_id), force, started, &result);
+        self.release_auto_ownership(model_id, &result);
         result
+    }
+
+    /// A model loaded any way other than an Auto cold start is not swappable.
+    fn release_auto_ownership(&self, model_id: &str, result: &Result<ControlOutcome, String>) {
+        let loaded = result.as_ref().is_ok_and(|outcome| {
+            outcome.state != ControlState::Conflict
+                && !self.local_host_status().is_ok_and(|host| {
+                    host.models
+                        .iter()
+                        .any(|m| m.id == model_id && m.is_independent_service())
+                })
+        });
+        if loaded {
+            self.admissions.set_auto_loaded(None);
+        }
     }
 
     /// A user's explicit load (tray, peer control, CLI). Unlike request-driven
@@ -790,6 +865,7 @@ impl LlamaSwapSupervisor {
             .load_model_inner(model_id, force, context_window, true)
             .await;
         self.record_lifecycle("reload", Some(model_id), force, started, &result);
+        self.release_auto_ownership(model_id, &result);
         result
     }
 
@@ -1549,6 +1625,7 @@ impl LlamaSwapSupervisor {
         let mut inflight = self.inflight.write().expect("inflight requests poisoned");
         apply_inflight_update(&mut inflight, update);
         drop(inflight);
+        self.admissions.mark_active();
         self.fleet.update_active_requests(self.active_count());
     }
 
@@ -2910,6 +2987,8 @@ mod tests {
         );
         assert!(fleet.local_peer_status().available);
         fleet.update_local_gpu_activity(crate::gpu_activity::GpuActivity::default());
+        // Within its grace period, even an Auto-loaded model is not replaced.
+        supervisor.admissions.mark_active();
         assert!(supervisor
             .prepare_inference("other", "v1/chat/completions", true)
             .await
@@ -3420,6 +3499,104 @@ mod tests {
         drop(supervisor);
         drop(fleet);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn off_frees_memory_only_after_running_work_finishes() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let unloads = Arc::new(AtomicU64::new(0));
+        let counter = unloads.clone();
+        let (listed, running) = (unloads.clone(), unloads.clone());
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let state = if listed.load(Ordering::SeqCst) == 0 { "loaded" } else { "unloaded" };
+                    async move {
+                        Json(serde_json::json!({"data":[
+                            {"id":"chat","status":{"value":state},"meta":{"llamaswap":{"kind":"text","capabilities":["chat"]}}}
+                        ]}))
+                    }
+                }),
+            )
+            .route(
+                "/running",
+                get(move || {
+                    let running = if running.load(Ordering::SeqCst) == 0 {
+                        serde_json::json!({"running":[{"model":"chat"}]})
+                    } else {
+                        serde_json::json!({"running":[]})
+                    };
+                    async move { Json(running) }
+                }),
+            )
+            .route(
+                "/api/models/unload",
+                post(move || {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory =
+            std::env::temp_dir().join(format!("relay-off-release-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let config: FleetConfig = serde_json::from_value(serde_json::json!({
+            "schema_version":2,"local_host_id":"test","poll_interval_seconds":5,"request_timeout_ms":1000,"peer_api_port":38473,
+            "hosts":[{"id":"test","display_name":"Test","address":"127.0.0.1","hardware":"test"}],
+            "llama_swap":{"listen_address":address.to_string(),"config_path":"llama-swap.yaml"}
+        }))
+        .unwrap();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let telemetry = Arc::new(TelemetryStore::new(&directory).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(&config.llama_swap, &directory, fleet.clone(), telemetry)
+                .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+
+        // Switching back On before work finishes leaves the model loaded.
+        supervisor.set_available(false).await.unwrap();
+        supervisor.inflight.write().unwrap().push(InflightRequest {
+            id: "running".into(),
+            model: "chat".into(),
+        });
+        let release = tokio::spawn(supervisor.clone().release_when_off());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            unloads.load(Ordering::SeqCst),
+            0,
+            "running work is never cut off"
+        );
+        supervisor.set_available(true).await.unwrap();
+        assert!(!release.await.unwrap().unwrap());
+        assert_eq!(unloads.load(Ordering::SeqCst), 0);
+
+        // Off with running work: the model unloads once the request finishes.
+        supervisor.set_available(false).await.unwrap();
+        let release = tokio::spawn(supervisor.clone().release_when_off());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(unloads.load(Ordering::SeqCst), 0);
+        supervisor.inflight.write().unwrap().clear();
+        assert!(release.await.unwrap().unwrap());
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]
