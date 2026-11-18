@@ -438,6 +438,51 @@ fn candidate_rank(
     Ok(tier)
 }
 
+/// Manual mode follows the machine, not a saved model. The harness's saved
+/// `host/model` route names the machine; that machine's selected model serves it,
+/// falling back to the saved profile when the machine reports no selection
+/// (an older peer, or nothing loaded there yet). A manual request never replaces
+/// a different loaded foreground model: it fails with a clear error instead.
+pub fn manual_target(snapshot: &FleetSnapshot, saved: &str) -> Result<String, String> {
+    let (host_id, saved_model) = saved
+        .split_once('/')
+        .filter(|(h, m)| !h.is_empty() && !m.is_empty())
+        .ok_or_else(|| format!("invalid saved route: {saved}"))?;
+    let host = snapshot
+        .hosts
+        .iter()
+        .find(|h| h.id == host_id)
+        .ok_or_else(|| format!("{host_id} is not in the fleet"))?;
+    if host.connection == ConnectionState::Offline {
+        return Err(format!("{} is offline", host.display_name));
+    }
+    let known = |id: &&str| host.models.iter().any(|m| m.id == *id);
+    let model = host
+        .selected_model_id
+        .as_deref()
+        .filter(known)
+        .or_else(|| Some(saved_model).filter(known))
+        .ok_or_else(|| {
+            format!(
+                "No model is selected on {}; choose one in the harness menu",
+                host.display_name
+            )
+        })?;
+    if let Some(loaded) = host.loaded_model_id.as_deref() {
+        let service = host
+            .models
+            .iter()
+            .any(|m| m.id == loaded && m.is_independent_service());
+        if loaded != model && !service {
+            return Err(format!(
+                "{} is running {loaded}, not its selected model {model}.                  Select {loaded} for {} or wait until {loaded} unloads.",
+                host.display_name, host.display_name
+            ));
+        }
+    }
+    Ok(format!("{host_id}/{model}"))
+}
+
 /// Free loaded candidates precede cold candidates, then busy loaded candidates.
 /// A previous choice remains sticky while it is still eligible and loaded.
 /// With `prefer_order`, list position decides first; a busy preferred model
@@ -690,6 +735,104 @@ mod tests {
             context: 65536,
         };
         (config, snapshot, needs)
+    }
+
+    fn manual_fixture() -> FleetSnapshot {
+        let (_, mut snapshot, _) = fixture();
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        let mut other = laptop.models[0].clone();
+        other.id = "gemma".into();
+        let mut embed: crate::domain::ModelProfile = serde_json::from_value(serde_json::json!({
+            "id":"embed", "display_name":"Embed", "runtime":"llama.cpp", "context_length":8192,
+            "capabilities":["embeddings"], "resource_pool":"cpu"
+        }))
+        .unwrap();
+        embed.kind = WorkloadKind::Text;
+        laptop.models.extend([other, embed]);
+        laptop.loaded_model_id = None;
+        snapshot
+    }
+
+    #[test]
+    fn manual_routes_follow_the_machine_selection_not_the_saved_profile() {
+        let mut snapshot = manual_fixture();
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.selected_model_id = Some("gemma".into());
+        assert_eq!(
+            manual_target(&snapshot, "laptop/qwen").unwrap(),
+            "laptop/gemma"
+        );
+    }
+
+    #[test]
+    fn manual_routes_fall_back_to_the_saved_profile_without_a_usable_selection() {
+        let mut snapshot = manual_fixture();
+        assert_eq!(
+            manual_target(&snapshot, "laptop/qwen").unwrap(),
+            "laptop/qwen"
+        );
+        // A renamed or removed selection falls back too.
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.selected_model_id = Some("renamed".into());
+        assert_eq!(
+            manual_target(&snapshot, "laptop/qwen").unwrap(),
+            "laptop/qwen"
+        );
+        let error = manual_target(&snapshot, "laptop/removed").unwrap_err();
+        assert!(error.contains("No model is selected"), "{error}");
+    }
+
+    #[test]
+    fn manual_routes_never_replace_a_different_loaded_model() {
+        let mut snapshot = manual_fixture();
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.selected_model_id = Some("qwen".into());
+        laptop.loaded_model_id = Some("gemma".into());
+        let error = manual_target(&snapshot, "laptop/qwen").unwrap_err();
+        assert!(error.contains("is running gemma"), "{error}");
+        // A CPU embedding service does not occupy the machine.
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.loaded_model_id = Some("embed".into());
+        assert_eq!(
+            manual_target(&snapshot, "laptop/qwen").unwrap(),
+            "laptop/qwen"
+        );
+    }
+
+    #[test]
+    fn manual_routes_report_offline_machines() {
+        let mut snapshot = manual_fixture();
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.connection = ConnectionState::Offline;
+        assert!(manual_target(&snapshot, "laptop/qwen")
+            .unwrap_err()
+            .contains("offline"));
+        assert!(manual_target(&snapshot, "missing/qwen").is_err());
+        assert!(manual_target(&snapshot, "no-slash").is_err());
     }
 
     #[test]

@@ -949,6 +949,7 @@ mod tests {
                 inference_controls: Default::default(),
             }],
             loaded_model_id: None,
+            selected_model_id: None,
             active_requests: 0,
             memory_used_bytes: None,
             memory_total_bytes: None,

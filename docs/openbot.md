@@ -12,7 +12,8 @@ and the Hermes route are independent.
 
 1. Start Agent Relay and load a chat/tool-capable model from a host menu.
 2. Enable **OpenBot** under **Settings → Show Harnesses** if hidden. Choose
-   **Route OpenBot**, then that host's running model. This selection persists.
+   **Route OpenBot**, then **Auto** or a machine. A machine uses its selected
+   model; **Change model** picks another. This selection persists.
 3. In OpenBot's **Server settings → Providers → Custom provider**, choose
    **Add custom provider → OpenAI-compatible endpoint** and save:
 

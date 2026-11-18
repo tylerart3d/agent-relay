@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { testFleet, testSettings, testModel } from "./uiTestFixtures";
@@ -23,6 +23,13 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { ModelMenu } from "./ModelMenu";
+
+// Route and launch menus list machines; a machine's models sit behind its toggle.
+async function pickMachineModel(user: ReturnType<typeof userEvent.setup>, machine: string, model: RegExp | string) {
+  const section = await screen.findByRole("region", { name: machine });
+  await user.click(within(section).getByRole("button", { name: /Change model|Choose a model/ }));
+  await user.click(within(section).getByRole("menuitem", { name: model }));
+}
 
 function openModelMenu(hostId: string, requestId: number) {
   const listener = tauri.listeners.get("model-menu-opened");
@@ -140,8 +147,7 @@ describe("ModelMenu controls", () => {
 
     for (const [index, [client, command]] of commands.entries()) {
       openModelMenu(`connector:${client}`, index + 10);
-      const choice = await screen.findByRole("menuitem", { name: /M1 Running on M1 Pro/ });
-      await user.click(choice);
+      await pickMachineModel(user, "M1 Pro", /M1 Running on M1 Pro/);
       // Launch menus only select; their Launch button applies the choice.
       const launch = screen.queryByRole("button", { name: /^Launch / });
       if (launch) {
@@ -157,13 +163,52 @@ describe("ModelMenu controls", () => {
     }
   });
 
+  it("routes a Manual harness to a machine's selected model and warns about sharers", async () => {
+    const fleet = testFleet();
+    fleet.hosts.find((host) => host.id === "workstation")!.selected_model_id = "workstation-3";
+    fleet.openbot.selected_model = "workstation/workstation-1";
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === "get_app_settings") return structuredClone(testSettings);
+      if (command === "get_fleet_snapshot") return structuredClone(fleet);
+      if (command === "get_routing_config") return { models: [], clients: {} };
+      if (command === "load_model") {
+        return { state: "noop", host_id: "workstation", active_requests: 0, loaded_model_id: "workstation-1", message: "" };
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    render(<ModelMenu />);
+    await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
+    openModelMenu("connector:hermes", 26);
+
+    // The machine row shows the machine's selection, not a per-harness model.
+    await user.click(await screen.findByRole("menuitem", { name: /^WORKSTATION: Workstation Model 3/ }));
+    await waitFor(() =>
+      expect(tauri.invoke).toHaveBeenCalledWith("connect_hermes_model", {
+        hostId: "workstation",
+        modelId: "workstation-3",
+      }),
+    );
+    // Selecting a model records it on the machine even when nothing must load.
+    expect(tauri.invoke).toHaveBeenCalledWith("load_model", {
+      hostId: "workstation",
+      modelId: "workstation-3",
+      force: false,
+    });
+
+    openModelMenu("connector:hermes", 27);
+    const section = await screen.findByRole("region", { name: "WORKSTATION" });
+    await user.click(within(section).getByRole("button", { name: "Change model" }));
+    expect(within(section).getByText(/also changes the model for OpenBot/)).toBeTruthy();
+  });
+
   it("switches the OpenCode route without restarting the desktop app", async () => {
     const user = userEvent.setup();
     render(<ModelMenu />);
     await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
     openModelMenu("connector:opencode", 25);
 
-    await user.click(await screen.findByRole("menuitem", { name: /M1 Running on M1 Pro/ }));
+    await pickMachineModel(user, "M1 Pro", /M1 Running on M1 Pro/);
     await waitFor(() =>
       expect(tauri.invoke).toHaveBeenCalledWith("connect_opencode_model", {
         hostId: "m1-pro",
@@ -277,8 +322,8 @@ describe("ModelMenu controls", () => {
     openModelMenu("connector:codex", 40);
 
     // Every compatible model is offered, not only running ones.
-    await user.click(await screen.findByRole("menuitem", { name: "Air Idle on Air-M4" }));
-    await screen.findByRole("menuitem", { name: "Air Idle on Air-M4, selected" });
+    await pickMachineModel(user, "Air-M4", "Air Idle on Air-M4");
+    await screen.findByRole("menuitem", { name: "Air-M4: Air Idle, selected" });
     await user.selectOptions(screen.getByLabelText("Thinking effort"), "medium");
     // Choosing does not load or launch anything.
     expect(tauri.invoke).not.toHaveBeenCalledWith("load_model", expect.anything());
@@ -315,7 +360,7 @@ describe("ModelMenu controls", () => {
     render(<ModelMenu />);
     await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
     openModelMenu("connector:pi", 41);
-    await user.click(await screen.findByRole("menuitem", { name: "Air Idle on Air-M4" }));
+    await pickMachineModel(user, "Air-M4", "Air Idle on Air-M4");
     const launch = screen.getByRole("button", { name: "Launch Pi" });
     await waitFor(() => expect((launch as HTMLButtonElement).disabled).toBe(false));
     await user.click(launch);

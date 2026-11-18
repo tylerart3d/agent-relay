@@ -885,7 +885,7 @@ button {
   background: rgba(113, 128, 141, 0.06);
 }
 
-.model-option.hermes-selected {
+.model-option.machine-selected {
   box-shadow: inset 2px 0 #76c7d8;
 }
 
@@ -925,7 +925,7 @@ button {
   background: rgba(93, 211, 158, 0.1);
 }
 
-.model-state.hermes {
+.model-state.selected {
   color: #76c7d8;
   background: rgba(118, 199, 216, 0.1);
 }
@@ -942,17 +942,6 @@ button {
   gap: 6px;
 }
 
-.hermes-target {
-  display: grid;
-  width: 16px;
-  height: 16px;
-  place-items: center;
-  border: 1px solid rgba(118, 199, 216, 0.55);
-  border-radius: 50%;
-  color: #76c7d8;
-  font-size: 0.48rem;
-  font-weight: 700;
-}
 
 .model-check {
   color: #5dd39e;
@@ -1701,6 +1690,15 @@ button {
   color: #71808d; font-size: 0.56rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
 }
 .connector-progress { margin: 0; padding: 6px 14px; color: #79cddd; font-size: 0.6rem; }
+.machine-change {
+  margin: 1px 6px 3px auto; display: block; border: 0; padding: 1px 4px;
+  color: #79cddd; background: none; font-size: 0.55rem; cursor: pointer;
+}
+.machine-change:disabled { color: #4c5862; cursor: default; }
+.machine-models { margin: 0 0 4px 10px; border-left: 1px solid rgba(118, 199, 216, 0.25); }
+.machine-sharers { margin: 2px 6px 3px; color: #d8b56f; font-size: 0.55rem; }
+:root[data-resolved-theme="light"] .machine-change { color: #2f7f93; }
+:root[data-resolved-theme="light"] .machine-sharers { color: #8a6418; }
 :root[data-resolved-theme="light"] .tray-section { border-color: #d5dde3; }
 :root[data-resolved-theme="light"] .tray-harness-open,
 :root[data-resolved-theme="light"] .tray-section-title button { border-color: #c5d0d8; color: #40515e; background: #f3f6f8; }

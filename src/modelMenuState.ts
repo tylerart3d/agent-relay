@@ -1,36 +1,52 @@
+import type { HostStatus, ModelProfile } from "./fleet";
+
 export interface ModelOptionState {
   loaded: boolean;
   cachedLoaded: boolean;
-  selectedInHermes: boolean;
+  /** This is the machine's manual-mode model. */
+  selected: boolean;
   disabled: boolean;
-}
-
-/**
- * The model Hermes is pinned to, or null when Hermes routes automatically.
- * Auto mode ignores the saved model, so the menu must not mark it.
- */
-export function hermesPinnedModel(
-  routingLoaded: boolean,
-  hermesMode: string | undefined,
-  hermesSelectedModel: string | null,
-): string | null {
-  return routingLoaded && hermesMode !== "auto" ? hermesSelectedModel : null;
 }
 
 export function getModelOptionState(
   online: boolean,
-  hostId: string,
   modelId: string,
   loadedModelId: string | null,
-  hermesSelectedModel: string | null,
+  selectedModelId: string | null | undefined,
 ): ModelOptionState {
   const matchesLoadedModel = loadedModelId === modelId;
   return {
     loaded: online && matchesLoadedModel,
     cachedLoaded: !online && matchesLoadedModel,
-    selectedInHermes: hermesSelectedModel === `${hostId}/${modelId}`,
+    selected: selectedModelId === modelId,
     disabled: !online,
   };
+}
+
+/**
+ * The model a Manual harness gets on this machine: the machine's selection, or,
+ * when the machine reports none, the harness's saved profile on that machine.
+ * Mirrors the proxy's resolution so the menu shows what requests will use.
+ */
+export function machineModel(
+  host: HostStatus,
+  savedRoute: string | null,
+  usable: (model: ModelProfile) => boolean = () => true,
+): ModelProfile | null {
+  const find = (id: string | null | undefined) =>
+    host.models.find((model) => model.id === id && usable(model)) ?? null;
+  const [savedHost, savedModel] = savedRoute?.split("/", 2) ?? [];
+  return find(host.selected_model_id) ?? (savedHost === host.id ? find(savedModel) : null);
+}
+
+/** Other Manual harnesses whose route names this machine. */
+export function manualSharers(
+  machineId: string,
+  harnesses: { name: string; savedRoute: string | null; auto: boolean }[],
+): string[] {
+  return harnesses
+    .filter((harness) => !harness.auto && harness.savedRoute?.startsWith(`${machineId}/`))
+    .map((harness) => harness.name);
 }
 
 interface OffsetNode {

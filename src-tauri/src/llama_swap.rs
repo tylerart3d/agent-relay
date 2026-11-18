@@ -727,6 +727,44 @@ impl LlamaSwapSupervisor {
         result
     }
 
+    /// A user's explicit load (tray, peer control, CLI). Unlike request-driven
+    /// loads, a chat model loaded this way becomes the machine's manual model.
+    pub async fn load_selected_model(
+        self: &Arc<Self>,
+        model_id: &str,
+        force: bool,
+        context_window: Option<u32>,
+    ) -> Result<ControlOutcome, String> {
+        let result = self
+            .load_model_with_context(model_id, force, context_window)
+            .await;
+        if result
+            .as_ref()
+            .is_ok_and(|outcome| outcome.state != ControlState::Conflict)
+        {
+            self.record_selected_model(model_id);
+        }
+        result
+    }
+
+    /// Auto preparation and request-driven loads never call this.
+    fn record_selected_model(&self, model_id: &str) {
+        let Ok(local) = self.local_host_status() else {
+            return;
+        };
+        if !local
+            .models
+            .iter()
+            .any(|m| m.id == model_id && m.is_manual_chat_model())
+        {
+            return;
+        }
+        if let Err(error) = config::set_selected_model(&self.config_dir, model_id) {
+            eprintln!("failed to save the selected model: {error}");
+        }
+        self.fleet.set_local_selected_model(model_id);
+    }
+
     pub async fn reload_model(
         self: &Arc<Self>,
         model_id: &str,
@@ -3382,6 +3420,79 @@ mod tests {
         drop(supervisor);
         drop(fleet);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_chat_load_becomes_the_machine_selection() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{routing::get, Json, Router};
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({"data":[
+                        {"id":"embed","status":{"value":"loaded"},"meta":{"llamaswap":{"kind":"text","capabilities":["embeddings"],"resource_pool":"cpu"}}},
+                        {"id":"chat","status":{"value":"loaded"},"meta":{"llamaswap":{"kind":"text","capabilities":["chat"]}}}
+                    ]}))
+                }),
+            )
+            .route(
+                "/running",
+                get(|| async {
+                    Json(serde_json::json!({"running":[{"model":"embed"},{"model":"chat"}]}))
+                }),
+            )
+            .route("/upstream/embed/v1/models", get(|| async { "ok" }))
+            .route("/upstream/chat/v1/models", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory =
+            std::env::temp_dir().join(format!("relay-selected-model-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let config: FleetConfig = serde_json::from_value(serde_json::json!({
+            "schema_version":2,"local_host_id":"test","poll_interval_seconds":5,"request_timeout_ms":1000,"peer_api_port":38473,
+            "hosts":[{"id":"test","display_name":"Test","address":"127.0.0.1","hardware":"test"}],
+            "llama_swap":{"listen_address":address.to_string(),"config_path":"llama-swap.yaml"}
+        }))
+        .unwrap();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let telemetry = Arc::new(TelemetryStore::new(&directory).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(&config.llama_swap, &directory, fleet.clone(), telemetry)
+                .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        let selected = || supervisor.local_host_status().unwrap().selected_model_id;
+        let saved = || {
+            crate::config::read_config(&directory.join("fleet.json"))
+                .unwrap()
+                .selected_model_id
+        };
+
+        // Request-driven loads (manual, direct, Auto) never change the machine's choice.
+        supervisor.load_model("chat", false).await.unwrap();
+        assert_eq!(selected(), None);
+        // A CPU service is never a manual-mode model, even when loaded explicitly.
+        supervisor
+            .load_selected_model("embed", false, None)
+            .await
+            .unwrap();
+        assert_eq!(selected(), None);
+        supervisor
+            .load_selected_model("chat", false, None)
+            .await
+            .unwrap();
+        assert_eq!(selected().as_deref(), Some("chat"));
+        assert_eq!(saved().as_deref(), Some("chat"));
+        server.abort();
     }
 
     #[tokio::test]

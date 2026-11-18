@@ -115,6 +115,29 @@ forwarding. No session identifiers enter telemetry. Responses still include
 `X-AgentRelay-Model` and `X-AgentRelay-Route-Mode`. Response bytes remain streamed
 unchanged: Relay does not invent assistant tokens to reset a harness watchdog.
 
+## Manual mode (machine selection)
+
+Manual mode (stored as `pinned` for compatibility) routes a harness to a machine,
+not to a model. Each machine has one **selected model**: the last chat model a
+user loaded there explicitly, from a host menu, a route or launch menu, a peer's
+`control/load`, or `agentrelayctl load`. The machine saves it in its own
+`fleet.json` (`selected_model_id`) and advertises it in peer status, so every
+Relay sees the same choice. It survives idle unloads. Auto preparation, direct
+`host/model` requests, and manual requests load models without changing it, so
+API traffic such as OCR never moves a machine's selection.
+
+A harness's saved `host/model` route names its machine. A manual request uses
+that machine's selected model, falling back to the saved profile when the
+machine reports no selection (an older peer, or nothing loaded yet). It loads
+the selection with a non-forced load when nothing else is loaded. It never
+replaces a different loaded foreground model; it returns
+`manual_model_unavailable` (HTTP 409) naming both models. CPU services such as
+embeddings do not occupy the machine. An Off or offline machine refuses manual
+work as before. The host menu marks each machine's selection **Selected**.
+Changing it affects every Manual harness on that machine; harness context
+windows written at connect time are not rewritten until the harness is routed
+again.
+
 ## Profiles and routing
 
 Profiles are displayed as a flat, host-first list. Runtime variants remain distinct. Text model IDs use `<host>/<profile>`, for example `gpu-host/coding-vllm` or `studio/reasoning-mlx`. Every profile advertises its workload kind, capabilities, lifecycle adapter, and resource pool. Hermes and OpenCode only see compatible text profiles; ComfyUI workflow profiles use a separate queue-oriented route.
@@ -147,7 +170,7 @@ Each host may have zero or one loaded profile. Different hosts may run models co
 
 Agent Relay consumes adapter in-flight state and retains cancellation IDs only in memory. A normal control request returns a conflict while any request is active. A forced request cancels those IDs, explicitly unloads the current profile, then applies the requested operation. Loading always unloads a different profile in the same resource pool first.
 
-The styled primary tray popup stacks one row per host and opens from either tray button. Selecting a row opens an adjacent profile submenu showing current state, available profiles, and unload action; the local node also exposes start or restart for `llama-swap`. Offline nodes and their cached profiles remain visible but disabled. The popup has three sections. **Machines** lists the hosts with their On/Off switches and an **Unload all** action (immediate). **Routes** has one line each for OpenCode, Hermes, OpenBot, and VS Code. **Launch** has one line per CLI (OpenCode, Hermes, Codex, Claude Code, Copilot, Pi); a line opens that CLI's launch menu and never launches by itself. Each harness line shows its Auto status (last assigned model or queued requests) or its pinned model. Opening a route line shows **Auto** first, then every compatible text model on every online, available machine, grouped by machine; choosing one applies it at once. A launch menu has the same model list, then the project folder, then the thinking level, then a **Launch** button. Choices in a launch menu are only selected until Launch is pressed; they start from the CLI's saved route, last folder, and saved level. Launch saves the mode and thinking level in one routing update and launches. Pinning a model that is not running loads it first with a non-forced load, so a busy host returns an error instead of cancelling work, and nothing is saved or launched. OpenCode's app and CLI share one routing policy because they share one configuration file. This menu is the only place that switches a harness between Auto and a pinned model; Settings › Auto routing shows the mode and edits approved models, minimum context, ordering, and concurrency. The parent and submenu dismiss together when focus leaves both windows. Settings always opens collapsed on a new tray invocation. The header has refresh; the footer opens Agent Relay Status. A debounced content watcher detects profile configuration changes; `llama-swap` reloads them itself (`--watch-config`), so Relay only refreshes its inventory and redraws, without a prompt or restart.
+The styled primary tray popup stacks one row per host and opens from either tray button. Selecting a row opens an adjacent profile submenu showing current state, available profiles, and unload action; the local node also exposes start or restart for `llama-swap`. Offline nodes and their cached profiles remain visible but disabled. The popup has three sections. **Machines** lists the hosts with their On/Off switches and an **Unload all** action (immediate). **Routes** has one line each for OpenCode, Hermes, OpenBot, and VS Code. **Launch** has one line per CLI (OpenCode, Hermes, Codex, Claude Code, Copilot, Pi); a line opens that CLI's launch menu and never launches by itself. Each harness line shows its Auto status (last assigned model or queued requests) or its pinned model. Opening a route line shows **Auto** first, then one row per machine with that machine's selected model; choosing a row applies Manual mode on that machine at once. Each machine row has **Change model**, which lists the machine's compatible models; picking one makes it the machine's selection and routes the harness there, and the list warns when other Manual harnesses use that machine. A launch menu has the same machine list, then the project folder, then the thinking level, then a **Launch** button. Choices in a launch menu are only selected until Launch is pressed; they start from the CLI's saved route, last folder, and saved level. Launch saves the mode and thinking level in one routing update and launches. Choosing a machine loads its selected model first with a non-forced load, so a busy host returns an error instead of cancelling work, and nothing is saved or launched. OpenCode's app and CLI share one routing policy because they share one configuration file. This menu is the only place that switches a harness between Auto and a pinned model; Settings › Auto routing shows the mode and edits approved models, minimum context, ordering, and concurrency. The parent and submenu dismiss together when focus leaves both windows. Settings always opens collapsed on a new tray invocation. The header has refresh; the footer opens Agent Relay Status. A debounced content watcher detects profile configuration changes; `llama-swap` reloads them itself (`--watch-config`), so Relay only refreshes its inventory and redraws, without a prompt or restart.
 
 ## Client integration
 

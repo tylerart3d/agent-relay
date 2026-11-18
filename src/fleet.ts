@@ -65,6 +65,8 @@ export interface HostStatus {
   connection: ConnectionState;
   models: ModelProfile[];
   loaded_model_id: string | null;
+  /** The machine's manual-mode model; it survives idle unloads. */
+  selected_model_id?: string | null;
   active_requests: number;
   memory_used_bytes: number | null;
   memory_total_bytes: number | null;

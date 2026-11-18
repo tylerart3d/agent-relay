@@ -290,6 +290,13 @@ impl ModelProfile {
             || (self.is_worker_service() && !matches!(self.resource_pool.as_str(), "" | "default"))
     }
 
+    /// A foreground chat model a Manual harness can use as a machine's selection.
+    pub fn is_manual_chat_model(&self) -> bool {
+        self.kind == WorkloadKind::Text
+            && self.capabilities.contains(&ProfileCapability::Chat)
+            && !self.is_independent_service()
+    }
+
     /// A worker that serves OpenAI-style speech routes.
     pub fn is_speech_worker(&self, capability: &ProfileCapability) -> bool {
         self.is_worker_service() && self.capabilities.contains(capability)
@@ -404,6 +411,10 @@ pub struct HostStatus {
     pub connection: ConnectionState,
     pub models: Vec<ModelProfile>,
     pub loaded_model_id: Option<String>,
+    /// The machine's manual-mode model: the last chat model the user loaded on it.
+    /// Survives idle unloads; Manual harnesses use it. Auto loads never change it.
+    #[serde(default)]
+    pub selected_model_id: Option<String>,
     pub active_requests: u32,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
@@ -533,6 +544,8 @@ pub struct PeerStatusResponse {
     pub hardware: Option<String>,
     pub models: Vec<ModelProfile>,
     pub loaded_model_id: Option<String>,
+    #[serde(default)]
+    pub selected_model_id: Option<String>,
     #[serde(default)]
     pub active_requests: u32,
     pub memory_used_bytes: Option<u64>,

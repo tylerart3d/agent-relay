@@ -124,6 +124,17 @@ impl FleetService {
         }
     }
 
+    pub(crate) fn set_local_selected_model(&self, model_id: &str) {
+        let mut snapshot = self.snapshot.write().expect("fleet snapshot poisoned");
+        if let Some(local) = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == self.config.local_host_id)
+        {
+            local.selected_model_id = Some(model_id.to_owned());
+        }
+    }
+
     pub(crate) fn require_local_available(&self) -> Result<(), String> {
         if self.local_peer_status().available {
             Ok(())
@@ -216,6 +227,7 @@ impl FleetService {
                 let mut status = initial_host_status(host, &config.local_host_id);
                 if host.id == config.local_host_id {
                     status.available = config.available;
+                    status.selected_model_id = config.selected_model_id.clone();
                 } else {
                     status.routing_version = 0;
                 }
@@ -593,6 +605,7 @@ impl FleetService {
             hardware: local.map(|host| host.hardware.clone()),
             models: local.map(|host| host.models.clone()).unwrap_or_default(),
             loaded_model_id: local.and_then(|host| host.loaded_model_id.clone()),
+            selected_model_id: local.and_then(|host| host.selected_model_id.clone()),
             active_requests: local.map(|host| host.active_requests).unwrap_or_default(),
             memory_used_bytes: local.and_then(|host| host.memory_used_bytes),
             memory_total_bytes: local.and_then(|host| host.memory_total_bytes),
@@ -1042,6 +1055,7 @@ fn initial_host_status(host: &HostConfig, local_host_id: &str) -> HostStatus {
         },
         models: Vec::new(),
         loaded_model_id: None,
+        selected_model_id: None,
         active_requests: 0,
         memory_used_bytes: None,
         memory_total_bytes: None,
@@ -1068,6 +1082,7 @@ fn online_status(host: &HostConfig, peer: PeerStatusResponse) -> HostStatus {
         connection: ConnectionState::Online,
         models: peer.models,
         loaded_model_id: peer.loaded_model_id,
+        selected_model_id: peer.selected_model_id,
         active_requests: peer.active_requests,
         memory_used_bytes: peer.memory_used_bytes,
         memory_total_bytes: peer.memory_total_bytes,

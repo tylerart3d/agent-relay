@@ -1,7 +1,9 @@
 # Auto routing in Agent Relay 2
 
-Each harness has a **Pinned** or **Auto** mode. Existing installations migrate to
-Pinned, preserving their routes. No models load during migration or startup.
+Each harness has a **Manual** or **Auto** mode. Manual (stored as `pinned`) uses
+the selected model of one machine; see [Manual mode](architecture.md#manual-mode-machine-selection).
+Existing installations migrate to Manual, preserving their routes. No models load
+during migration or startup.
 
 ## Setup
 

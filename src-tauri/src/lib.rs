@@ -442,7 +442,9 @@ async fn load_model(
     llama_swap: tauri::State<'_, SharedLlamaSwapSupervisor>,
 ) -> Result<domain::ControlOutcome, String> {
     let outcome = if fleet.is_local_host(&host_id) {
-        llama_swap.load_model(&model_id, force).await?
+        llama_swap
+            .load_selected_model(&model_id, force, None)
+            .await?
     } else {
         let outcome = fleet
             .request_peer_load(
@@ -507,12 +509,16 @@ async fn reload_client_model(
     llama_swap: tauri::State<'_, SharedLlamaSwapSupervisor>,
 ) -> Result<domain::ControlOutcome, String> {
     let snapshot = fleet.snapshot();
-    let selected = match client.as_str() {
-        "hermes" => snapshot.hermes.selected_model,
-        "opencode" => snapshot.opencode.selected_model,
-        "openbot" => snapshot.openbot.selected_model,
+    let saved = match client.as_str() {
+        "hermes" => snapshot.hermes.selected_model.clone(),
+        "opencode" => snapshot.opencode.selected_model.clone(),
+        "openbot" => snapshot.openbot.selected_model.clone(),
         _ => return Err(format!("unsupported live route: {client}")),
     };
+    let selected = saved
+        .as_deref()
+        .map(|saved| routing::manual_target(&snapshot, saved))
+        .transpose()?;
     if selected.as_deref() != Some(expected_model.as_str()) {
         return Err("Route changed; reopen the route menu before reloading".into());
     }
@@ -932,10 +938,17 @@ fn launch_cli(
     } else {
         None
     };
+    let manual = if auto {
+        None
+    } else {
+        let saved = selected_cli_model(&snapshot, harness)
+            .ok_or_else(|| format!("choose a machine for {client} before launching it"))?;
+        Some(routing::manual_target(&snapshot, saved)?)
+    };
     let selected_model = auto_seed
         .as_deref()
-        .or_else(|| selected_cli_model(&snapshot, harness))
-        .ok_or_else(|| format!("choose a model for {client} before launching it"))?;
+        .or(manual.as_deref())
+        .ok_or_else(|| format!("choose a machine for {client} before launching it"))?;
     let (host_id, model_id) = selected_model
         .split_once('/')
         .ok_or_else(|| format!("invalid selected model: {selected_model}"))?;
@@ -1379,6 +1392,7 @@ mod orchestration_tests {
                     inference_controls: Default::default(),
                 }],
                 loaded_model_id: Some("ornith".into()),
+                selected_model_id: None,
                 active_requests: 0,
                 memory_used_bytes: None,
                 memory_total_bytes: None,

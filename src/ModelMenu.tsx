@@ -21,7 +21,7 @@ import type {
 } from "./fleet";
 import { measureMenuHeight } from "./menuSizing";
 import { useNotice } from "./notices";
-import { getModelOptionState, hermesPinnedModel } from "./modelMenuState";
+import { getModelOptionState, machineModel, manualSharers } from "./modelMenuState";
 import { HARNESS_EFFORTS, effortBudget, effortLabel, formatBudget, resolveEffort } from "./inference";
 
 // Backend client names for the CLI launchers.
@@ -174,6 +174,8 @@ export function ModelMenu() {
     target: string | null;
     effort: ReasoningEffort | "" | null;
   }>({ target: null, effort: null });
+  // The route or launch menu's machine whose model list is expanded.
+  const [expandedMachine, setExpandedMachine] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -247,6 +249,7 @@ export function ModelMenu() {
         setProject(readCliProject(payload.host_id.slice("connector:".length)));
       }
       setLaunchDraft({ target: null, effort: null });
+      setExpandedMachine(null);
       setActionError(null);
       setPendingAction(null);
       void readSnapshot();
@@ -366,8 +369,9 @@ export function ModelMenu() {
   // Loads a model that is not running; never cancels another host's work.
   const ensureLoaded = useCallback(
     async (target: HostStatus, model: ModelProfile) => {
-      if (target.loaded_model_id === model.id) return;
-      setConnectorProgress(`Loading ${model.display_name} on ${target.display_name}…`);
+      if (target.loaded_model_id !== model.id) {
+        setConnectorProgress(`Loading ${model.display_name} on ${target.display_name}…`);
+      }
       const outcome = await invoke<ControlOutcome>("load_model", {
         hostId: target.id,
         modelId: model.id,
@@ -602,28 +606,41 @@ export function ModelMenu() {
     const policy = autoRouting.routing.clients[routingClient] ?? defaultPolicy;
     const auto = policy.mode === "auto";
     const details = CONNECTOR_DETAILS[connector];
+    // Manual routes name a machine; the machine's selected model serves them.
     const savedModel = fleet?.[details.stateKey].selected_model ?? null;
+    const savedHostId = savedModel?.split("/")[0] ?? null;
     const launches = Boolean(details.launches);
+    const compatible = (model: ModelProfile) =>
+      model.kind === "text" && (!details.capability || model.capabilities.includes(details.capability));
+    const machines = (fleet?.hosts ?? [])
+      .map((candidate) => ({
+        host: candidate,
+        models: candidate.models.filter(compatible),
+        current: machineModel(candidate, savedModel, compatible),
+      }))
+      .filter((entry) => entry.models.length > 0);
+    const savedMachine = machines.find((entry) => entry.host.id === savedHostId);
+    const savedTarget = savedMachine?.current ? `${savedMachine.host.id}/${savedMachine.current.id}` : null;
     // Launch menus show the draft choice; route menus show the saved route.
-    const draftTarget = launches ? launchDraft.target ?? (auto ? "auto" : savedModel) : null;
+    const draftTarget = launches ? launchDraft.target ?? (auto ? "auto" : savedTarget) : null;
     const showAuto = launches ? draftTarget === "auto" : auto;
-    const selectedModel = launches ? (draftTarget === "auto" ? null : draftTarget) : savedModel;
+    const selectedModel = launches ? (draftTarget === "auto" ? null : draftTarget) : savedTarget;
+    const selectedHostId = selectedModel?.split("/")[0] ?? (showAuto ? null : savedHostId);
     const clientName = details.name;
     const routeClient =
       connector === "hermes" || connector === "opencode" || connector === "openbot"
         ? connector
         : null;
-    const compatible = (model: ModelProfile) =>
-      model.kind === "text" && (!details.capability || model.capabilities.includes(details.capability));
-    const machines = (fleet?.hosts ?? [])
-      .map((candidate) => ({ host: candidate, models: candidate.models.filter(compatible) }))
-      .filter((entry) => entry.models.length > 0);
-    // A saved route outlives its loaded process; read controls from the catalog.
-    const selectedProfile = fleet?.hosts
-      .flatMap((candidate) =>
-        candidate.models.filter((model) => `${candidate.id}/${model.id}` === selectedModel),
-      )
-      .find(compatible);
+    const selectedProfile = machines
+      .flatMap((entry) => entry.models.map((model) => ({ qualified: `${entry.host.id}/${model.id}`, model })))
+      .find((entry) => entry.qualified === selectedModel)?.model;
+    const otherHarnesses = (Object.keys(CONNECTOR_DETAILS) as ConnectorClient[])
+      .filter((client) => client !== "opencode_cli" && CONNECTOR_DETAILS[client].stateKey !== details.stateKey)
+      .map((client) => ({
+        name: CONNECTOR_DETAILS[client].name,
+        savedRoute: fleet?.[CONNECTOR_DETAILS[client].stateKey].selected_model ?? null,
+        auto: (autoRouting.routing.clients[canonicalClient(client)] ?? defaultPolicy).mode === "auto",
+      }));
     const thinking = selectedProfile?.inference_controls.thinking ?? null;
     // Saved per harness; each model maps it to its nearest level.
     const savedEffort = policy.reasoning_effort ?? null;
@@ -660,8 +677,8 @@ export function ModelMenu() {
             <span>
               {details.subtitle ??
                 (launches
-                  ? "Choose a model, project, and thinking level, then launch"
-                  : "Pick Auto or a model; a model that is not running loads first")}
+                  ? "Choose Auto or a machine, a project, and a thinking level, then launch"
+                  : "Pick Auto or a machine; the machine's selected model loads if needed")}
             </span>
           </div>
         </header>
@@ -690,49 +707,102 @@ export function ModelMenu() {
           {machines.length === 0 && (
             <p className="empty-models">{clientName} needs a model served through its required API.</p>
           )}
-          {machines.map(({ host: machine, models }) => {
+          {machines.map(({ host: machine, models, current: saved }) => {
             const online = machine.connection !== "offline";
             const usable = online && machine.available !== false;
+            const chosen = !showAuto && selectedHostId === machine.id;
+            // A launch draft's model becomes the machine's selection when it launches.
+            const current = (launches && chosen && selectedProfile) || saved;
+            const running = online && current !== null && machine.loaded_model_id === current.id;
+            const expanded = expandedMachine === machine.id;
+            const sharers = manualSharers(machine.id, otherHarnesses);
             return (
               <section className="connector-machine" key={machine.id} aria-label={machine.display_name}>
                 <h3>
                   {machine.display_name}
                   <small>{!online ? "Offline" : machine.available === false ? "Off" : ""}</small>
                 </h3>
-                {models.map((model) => {
-                  const qualified = `${machine.id}/${model.id}`;
-                  const running = online && machine.loaded_model_id === model.id;
-                  const selected = !showAuto && selectedModel === qualified;
-                  return (
-                    <button
-                      aria-label={`${model.display_name} on ${machine.display_name}${
-                        running ? ", running" : ""
-                      }${selected ? `, ${launches ? "selected" : "routed"}` : ""}`}
-                      className={`model-option ${running ? "running" : ""} ${selected ? "client-selected" : ""}`}
-                      disabled={connectorBusy || !usable}
-                      key={qualified}
-                      role="menuitem"
-                      onClick={() =>
-                        launches
-                          ? setLaunchDraft((draft) => ({ ...draft, target: qualified }))
-                          : void chooseModel(connector, machine, model)}
-                    >
-                      <span>
-                        <strong>{model.display_name}</strong>
-                        <small className="model-meta">
-                          <span>{model.runtime}</span>
-                          {model.context_length ? <span>{Math.round(model.context_length / 1024)}K</span> : null}
+                <button
+                  aria-label={`${machine.display_name}: ${current?.display_name ?? "no model selected"}${
+                    running ? ", running" : ""
+                  }${chosen ? `, ${launches ? "selected" : "routed"}` : ""}`}
+                  className={`model-option machine-option ${running ? "running" : ""} ${chosen ? "client-selected" : ""}`}
+                  disabled={connectorBusy || !usable || current === null}
+                  role="menuitem"
+                  onClick={() => {
+                    if (!current) return;
+                    if (launches) setLaunchDraft((draft) => ({ ...draft, target: `${machine.id}/${current.id}` }));
+                    else void chooseModel(connector, machine, current);
+                  }}
+                >
+                  <span>
+                    <strong>{current?.display_name ?? "No model selected"}</strong>
+                    <small className="model-meta">
+                      {current ? (
+                        <>
+                          <span>{current.runtime}</span>
+                          {current.context_length ? <span>{Math.round(current.context_length / 1024)}K</span> : null}
                           {running ? <span className="model-state running">Running</span> : <span>Loads first</span>}
-                        </small>
-                      </span>
-                      {selected && (
-                        <span className="model-state connected">
-                          {launches ? "Selected" : "Routed"}
-                        </span>
+                        </>
+                      ) : (
+                        <span>Choose this machine's model below</span>
                       )}
-                    </button>
-                  );
-                })}
+                    </small>
+                  </span>
+                  {chosen && (
+                    <span className="model-state connected">
+                      {launches ? "Selected" : "Routed"}
+                    </span>
+                  )}
+                </button>
+                <button
+                  aria-expanded={expanded}
+                  className="machine-change"
+                  disabled={connectorBusy || !usable}
+                  onClick={() => setExpandedMachine(expanded ? null : machine.id)}
+                >
+                  {expanded ? "Hide models" : current ? "Change model" : "Choose a model"}
+                </button>
+                {expanded && (
+                  <div className="machine-models" role="group" aria-label={`${machine.display_name} models`}>
+                    {sharers.length > 0 && (
+                      <p className="machine-sharers">
+                        Changing it also changes the model for {sharers.join(", ")}.
+                      </p>
+                    )}
+                    {models.map((model) => {
+                      const qualified = `${machine.id}/${model.id}`;
+                      const modelRunning = online && machine.loaded_model_id === model.id;
+                      const picked = current?.id === model.id;
+                      return (
+                        <button
+                          aria-label={`${model.display_name} on ${machine.display_name}${
+                            modelRunning ? ", running" : ""
+                          }${picked ? ", selected" : ""}`}
+                          className={`model-option ${modelRunning ? "running" : ""} ${picked ? "machine-selected" : ""}`}
+                          disabled={connectorBusy || !usable}
+                          key={qualified}
+                          role="menuitem"
+                          onClick={() => {
+                            setExpandedMachine(null);
+                            if (launches) setLaunchDraft((draft) => ({ ...draft, target: qualified }));
+                            else void chooseModel(connector, machine, model);
+                          }}
+                        >
+                          <span>
+                            <strong>{model.display_name}</strong>
+                            <small className="model-meta">
+                              <span>{model.runtime}</span>
+                              {model.context_length ? <span>{Math.round(model.context_length / 1024)}K</span> : null}
+                              {modelRunning ? <span className="model-state running">Running</span> : <span>Loads first</span>}
+                            </small>
+                          </span>
+                          {picked && <span className="model-state selected">Selected</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             );
           })}
@@ -865,30 +935,24 @@ export function ModelMenu() {
       <div className="model-menu-list" role="menu">
         {host.models.length === 0 && <p className="empty-models">No models configured</p>}
         {host.models.map((model) => {
-          const hermesTarget = hermesPinnedModel(
-            autoRouting.loaded,
-            autoRouting.routing.clients.hermes?.mode,
-            fleet?.hermes.selected_model ?? null,
-          );
           const voice = model.kind === "voice" && model.capabilities.includes("realtime_audio");
-          const { cachedLoaded, disabled, loaded, selectedInHermes } = getModelOptionState(
+          const { cachedLoaded, disabled, loaded, selected } = getModelOptionState(
             online,
-            host.id,
             model.id,
             host.loaded_model_id,
-            hermesTarget,
+            host.selected_model_id,
           );
           return (
             <button
               aria-label={`${model.display_name}${loaded ? ", running" : ""}${
                 cachedLoaded ? ", last seen running while host was online" : ""
               }${
-                selectedInHermes ? ", selected in Hermes" : ""
+                selected ? ", selected for Manual harnesses" : ""
               }`}
               className={`model-option ${loaded ? "running" : ""} ${
                 cachedLoaded ? "cached-loaded" : ""
               } ${
-                selectedInHermes ? "hermes-selected" : ""
+                selected ? "machine-selected" : ""
               }`}
               disabled={!available || (voice ? !online : disabled) || actionBusy || pendingAction !== null}
               key={model.id}
@@ -908,11 +972,10 @@ export function ModelMenu() {
                   {voice && <span>Open voice conversation</span>}
                   {loaded && <span className="model-state running">Running</span>}
                   {cachedLoaded && <span className="model-state cached">Last seen</span>}
-                  {selectedInHermes && <span className="model-state hermes">Hermes</span>}
+                  {selected && <span className="model-state selected">Selected</span>}
                 </small>
               </span>
               <span className="model-indicators" aria-hidden="true">
-                {selectedInHermes && <span className="hermes-target">H</span>}
                 {loaded && <span className="model-check">✓</span>}
               </span>
             </button>

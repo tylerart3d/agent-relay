@@ -538,7 +538,7 @@ async fn load_model(
     control_response(
         state
             .llama_swap
-            .load_model_with_context(&request.model_id, request.force, request.context_window)
+            .load_selected_model(&request.model_id, request.force, request.context_window)
             .await,
     )
 }

@@ -604,7 +604,7 @@ async fn fleet_load_model(
     let result = if state.fleet.is_local_host(&request.host_id) {
         state
             .llama_swap
-            .load_model_with_context(&request.model_id, request.force, request.context_window)
+            .load_selected_model(&request.model_id, request.force, request.context_window)
             .await
     } else {
         state
@@ -800,7 +800,10 @@ async fn client_models(State(state): State<ProxyState>, Path(client): Path<Strin
         Ok(selected_model) => selected_model,
         Err(error) => return openai_error(StatusCode::NOT_FOUND, "unknown_client", error),
     };
-    let mut online = selected_model
+    let manual =
+        selected_model.and_then(|saved| crate::routing::manual_target(&snapshot, saved).ok());
+    let mut online = manual
+        .as_deref()
         .and_then(|qualified| qualified.split_once('/'))
         .and_then(|(host_id, model_id)| {
             snapshot
@@ -1067,7 +1070,12 @@ async fn client_proxy_request(
         selected
     } else {
         match client_selected_model(&snapshot, &client) {
-            Ok(Some(selected_model)) => selected_model.to_owned(),
+            Ok(Some(saved)) => match crate::routing::manual_target(&snapshot, saved) {
+                Ok(target) => target,
+                Err(error) => {
+                    return openai_error(StatusCode::CONFLICT, "manual_model_unavailable", error)
+                }
+            },
             Ok(None) => {
                 return openai_error(
                     StatusCode::CONFLICT,

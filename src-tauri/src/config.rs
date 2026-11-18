@@ -57,6 +57,10 @@ pub struct FleetConfig {
     pub model_context_overrides: BTreeMap<String, u32>,
     #[serde(default = "enabled_by_default")]
     pub available: bool,
+    /// This machine's manual-mode model (a local profile id), set when the user
+    /// loads a chat model here. Manual harnesses on any Relay use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model_id: Option<String>,
     #[serde(default)]
     pub routing: crate::routing::RoutingConfig,
     pub hosts: Vec<HostConfig>,
@@ -226,6 +230,7 @@ impl FleetConfig {
         Self {
             schema_version: 2,
             available: true,
+            selected_model_id: None,
             routing: Default::default(),
             local_host_id,
             poll_interval_seconds: 5,
@@ -586,6 +591,18 @@ pub(crate) fn set_routing(
     let mut config = read_config(&path)?;
     config.routing = routing;
     config.schema_version = 2;
+    write_config(&path, &config)
+}
+
+/// Record this machine's manual-mode model; unchanged values are not rewritten.
+pub(crate) fn set_selected_model(config_dir: &Path, model_id: &str) -> Result<(), String> {
+    let _guard = lock_config_updates()?;
+    let path = config_dir.join(CONFIG_FILE_NAME);
+    let mut config = read_config(&path)?;
+    if config.selected_model_id.as_deref() == Some(model_id) {
+        return Ok(());
+    }
+    config.selected_model_id = Some(model_id.to_owned());
     write_config(&path, &config)
 }
 
