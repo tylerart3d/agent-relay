@@ -1622,10 +1622,15 @@ impl LlamaSwapSupervisor {
         let Ok(update) = serde_json::from_str::<InflightUpdate>(&envelope.data) else {
             return;
         };
+        // Snapshots repeat on every event-stream connection; only an event that
+        // involves a request counts as activity for the Auto swap grace period.
+        let activity = inflight_activity(&update);
         let mut inflight = self.inflight.write().expect("inflight requests poisoned");
         apply_inflight_update(&mut inflight, update);
         drop(inflight);
-        self.admissions.mark_active();
+        if activity {
+            self.admissions.mark_active();
+        }
         self.fleet.update_active_requests(self.active_count());
     }
 
@@ -2755,6 +2760,15 @@ struct InflightRequest {
     model: String,
 }
 
+fn inflight_activity(update: &InflightUpdate) -> bool {
+    match update.operation.as_str() {
+        "snapshot" => !update.requests.is_empty(),
+        "upsert" => update.request.is_some(),
+        "remove" => update.id.is_some(),
+        _ => false,
+    }
+}
+
 fn apply_inflight_update(requests: &mut Vec<InflightRequest>, update: InflightUpdate) {
     match update.operation.as_str() {
         "snapshot" => *requests = update.requests,
@@ -3499,6 +3513,28 @@ mod tests {
         drop(supervisor);
         drop(fleet);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn only_request_events_count_as_activity() {
+        let update =
+            |json: serde_json::Value| serde_json::from_value::<InflightUpdate>(json).unwrap();
+        // llama-swap repeats an empty snapshot on every event-stream connection.
+        assert!(!inflight_activity(&update(
+            serde_json::json!({"operation":"snapshot","requests":[]})
+        )));
+        assert!(inflight_activity(&update(
+            serde_json::json!({"operation":"snapshot","requests":[{"id":"a","model":"qwen"}]})
+        )));
+        assert!(inflight_activity(&update(
+            serde_json::json!({"operation":"upsert","request":{"id":"a","model":"qwen"}})
+        )));
+        assert!(inflight_activity(&update(
+            serde_json::json!({"operation":"remove","id":"a"})
+        )));
+        assert!(!inflight_activity(&update(
+            serde_json::json!({"operation":"other"})
+        )));
     }
 
     #[tokio::test]
