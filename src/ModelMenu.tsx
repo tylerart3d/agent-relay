@@ -21,7 +21,7 @@ import type {
 } from "./fleet";
 import { measureMenuHeight } from "./menuSizing";
 import { useNotice } from "./notices";
-import { getModelOptionState } from "./modelMenuState";
+import { getModelOptionState, hermesPinnedModel } from "./modelMenuState";
 import { HARNESS_EFFORTS, effortBudget, effortLabel, formatBudget, resolveEffort } from "./inference";
 
 // Backend client names for the CLI launchers.
@@ -865,13 +865,18 @@ export function ModelMenu() {
       <div className="model-menu-list" role="menu">
         {host.models.length === 0 && <p className="empty-models">No models configured</p>}
         {host.models.map((model) => {
+          const hermesTarget = hermesPinnedModel(
+            autoRouting.loaded,
+            autoRouting.routing.clients.hermes?.mode,
+            fleet?.hermes.selected_model ?? null,
+          );
           const voice = model.kind === "voice" && model.capabilities.includes("realtime_audio");
           const { cachedLoaded, disabled, loaded, selectedInHermes } = getModelOptionState(
             online,
             host.id,
             model.id,
             host.loaded_model_id,
-            fleet?.hermes.selected_model ?? null,
+            hermesTarget,
           );
           return (
             <button

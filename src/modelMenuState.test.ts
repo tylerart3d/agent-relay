@@ -2,8 +2,26 @@ import { describe, expect, it } from "vitest";
 import {
   dispatchTrayAction,
   getModelOptionState,
+  hermesPinnedModel,
   layoutOffsetTop,
 } from "./modelMenuState";
+
+describe("hermesPinnedModel", () => {
+  const saved = "workstation/qwen";
+
+  it("ignores the saved model while Hermes routes automatically", () => {
+    expect(hermesPinnedModel(true, "auto", saved)).toBeNull();
+  });
+
+  it("marks the saved model while Hermes is pinned", () => {
+    expect(hermesPinnedModel(true, "pinned", saved)).toBe(saved);
+    expect(hermesPinnedModel(true, undefined, saved)).toBe(saved);
+  });
+
+  it("marks nothing until routing settings have loaded", () => {
+    expect(hermesPinnedModel(false, undefined, saved)).toBeNull();
+  });
+});
 
 describe("getModelOptionState", () => {
   it("keeps a loaded model selectable so it can retarget Hermes", () => {

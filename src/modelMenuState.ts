@@ -5,6 +5,18 @@ export interface ModelOptionState {
   disabled: boolean;
 }
 
+/**
+ * The model Hermes is pinned to, or null when Hermes routes automatically.
+ * Auto mode ignores the saved model, so the menu must not mark it.
+ */
+export function hermesPinnedModel(
+  routingLoaded: boolean,
+  hermesMode: string | undefined,
+  hermesSelectedModel: string | null,
+): string | null {
+  return routingLoaded && hermesMode !== "auto" ? hermesSelectedModel : null;
+}
+
 export function getModelOptionState(
   online: boolean,
   hostId: string,
