@@ -278,3 +278,8 @@ Embedding-only profiles may use `resource_pool: embeddings` when their llama-swa
 group is persistent, non-exclusive, and `swap: false`. This opt-in allows CPU or
 Metal embedding runtimes to coexist; existing `cpu` pools remain supported.
 Generic/default GPU pools and chat-capable profiles do not qualify implicitly.
+
+An idle Auto-loaded foreground model (no requests for 5 minutes) yields to
+background work as of 2.9.1. Before that, background requests routed through an
+Auto list were refused until the foreground model unloaded on its TTL, because
+the 3-minute starvation release only starts when a request reaches the host.

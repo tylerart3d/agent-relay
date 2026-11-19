@@ -375,6 +375,15 @@ impl LlamaSwapSupervisor {
                 .expect("background wait poisoned") = BackgroundWait::default();
             return Ok(());
         }
+        // An Auto-loaded foreground model idle for AUTO_SWAP_IDLE yields like it
+        // does to another harness's Auto choice; the load path replaces it.
+        let loaded = host.loaded_model_id.as_deref();
+        if loaded.is_some()
+            && blockers.iter().all(|id| *id == loaded)
+            && self.admissions.auto_idle(loaded, self.active_count())
+        {
+            return Ok(());
+        }
         let waited = self
             .background_wait
             .lock()
@@ -3188,6 +3197,93 @@ mod tests {
         assert!(wait.refused(start + FOREGROUND_RELEASE_AFTER));
         let later = start + FOREGROUND_RELEASE_AFTER + BACKGROUND_DEMAND_STALE * 2;
         assert!(!wait.refused(later), "old demand must not release a model");
+    }
+
+    #[tokio::test]
+    async fn an_idle_auto_loaded_foreground_model_yields_to_background_work() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let loaded = Arc::new(Mutex::new("chat".to_owned()));
+        let native_busy = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/v1/models", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                Json(serde_json::json!({"data":[
+                    {"id":"ocr","status":{"value":if current=="ocr" {"loaded"} else {"unloaded"}},"meta":{"llamaswap":{"runtime":"llama.cpp","context_slots":6,"priority":"background"}}},
+                    {"id":"chat","status":{"value":if current=="chat" {"loaded"} else {"unloaded"}},"meta":{"llamaswap":{"runtime":"llama.cpp"}}},
+                    {"id":"embed","status":{"value":"loaded"},"meta":{"llamaswap":{"capabilities":["embeddings"],"resource_pool":"embeddings"}}}
+                ]}))
+            }}}))
+            .route("/running", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                let mut running=vec![serde_json::json!({"model":"embed","state":"ready","proxy":format!("http://{address}")})];
+                if !current.is_empty() {running.push(serde_json::json!({"model":current,"state":"ready","proxy":format!("http://{address}")}));}
+                Json(serde_json::json!({"running":running}))
+            }}}))
+            .route("/slots", get({let busy=native_busy.clone(); move || {let busy=busy.clone(); async move {
+                Json(serde_json::json!([{"id":0,"n_ctx":16384,"is_processing":busy.load(Ordering::SeqCst)}]))
+            }}}))
+            .route("/api/models/unload/{model}", post({let loaded=loaded.clone(); let events=events.clone(); move |axum::extract::Path(model):axum::extract::Path<String>| {
+                let loaded=loaded.clone(); let events=events.clone(); async move {
+                    events.lock().unwrap().push(format!("unload-{model}")); *loaded.lock().unwrap()=String::new(); "ok"
+                }
+            }}));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory =
+            std::env::temp_dir().join(format!("relay-release-{}", uuid::Uuid::new_v4()));
+        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
+        config.llama_swap.listen_address = address.to_string();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(
+                &config.llama_swap,
+                &directory,
+                fleet.clone(),
+                Arc::new(TelemetryStore::new(&directory).unwrap()),
+            )
+            .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        let occupied = |r: Result<(), String>| r.unwrap_err().starts_with("host_occupied");
+        let reserved = || {
+            fleet
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| h.id == fleet.snapshot().local_host_id)
+                .unwrap()
+                .reclaim
+                .reserved
+        };
+        // Loaded by hand (or not by Auto): background work waits, and peers see it reserved.
+        assert!(occupied(supervisor.check_background_residency("ocr").await));
+        assert!(reserved());
+        // Loaded by Auto but used just now: still blocks.
+        supervisor.admissions.set_auto_loaded(Some("chat"));
+        assert!(occupied(supervisor.check_background_residency("ocr").await));
+        assert!(reserved());
+        // Idle for the swap grace period: background work may replace it.
+        tokio::time::sleep(crate::admission::AUTO_SWAP_IDLE + Duration::from_millis(50)).await;
+        assert!(!reserved());
+        supervisor.check_background_residency("ocr").await.unwrap();
+        // A running request makes it busy again.
+        let reply = supervisor.track_inference("chat").unwrap();
+        assert!(supervisor.check_background_residency("ocr").await.is_err());
+        drop(reply);
+        // Nothing was unloaded by the check itself; the load path does that.
+        assert!(events.lock().unwrap().is_empty());
+        server.abort();
     }
 
     #[tokio::test]

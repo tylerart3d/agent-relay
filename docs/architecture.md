@@ -340,4 +340,9 @@ CPU/Metal embedding pools remain untouched. New background requests receive 503
 `host_reclaimed` or `host_occupied` with Retry-After and remain blocked until the
 foreground model's actual unload. Already-streaming cancellation ends with a
 stream error, never a fabricated success. See [Auto routing](auto-routing.md)
-for the client retry contract, cancellation bounds and compatibility.
+for the client retry contract, cancellation bounds and compatibility. Since 2.9.1 a foreground model that
+Auto loaded and that has been idle for the 5-minute swap grace no longer blocks
+background work: the host stops advertising itself as reserved, and a background
+request replaces the model like another harness's Auto choice would. A model
+loaded any other way still blocks until it unloads or the 3-minute starvation
+release frees it.

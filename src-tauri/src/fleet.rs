@@ -364,7 +364,10 @@ impl FleetService {
             local.reclaim.auto_idle = self
                 .admissions
                 .auto_idle(local.loaded_model_id.as_deref(), local.active_requests);
+            // A resident foreground model blocks background work, unless Auto
+            // loaded it and it has been idle for the swap grace period.
             local.reclaim.reserved |= !local.reclaim.models.is_empty()
+                && !local.reclaim.auto_idle
                 && local.loaded_model_id.as_ref().is_some_and(|id| {
                     !local.reclaim.models.contains(id)
                         && !local
