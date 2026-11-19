@@ -154,6 +154,11 @@ impl ThinkingControls {
 pub struct TemperatureControls {
     #[serde(default)]
     pub default: Option<f32>,
+    /// Bounds for a temperature a client is allowed to send; values are clamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

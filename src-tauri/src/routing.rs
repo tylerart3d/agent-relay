@@ -23,6 +23,8 @@ pub const CLIENTS: &[&str] = &[
 /// Clients defined only in `fleet.json` (`routing.clients`). They have no launch or
 /// setup integration; they exist to give a program its own Auto list.
 pub const MAX_CONFIG_CLIENTS: usize = 32;
+/// Internal client labels of direct `/v1` requests; never a routing policy.
+const RESERVED_CLIENT_NAMES: &[&str] = &["openai"];
 
 pub fn is_builtin_client(client: &str) -> bool {
     CLIENTS.contains(&client) || client == "opencode_cli"
@@ -86,6 +88,13 @@ pub struct ClientPolicy {
     /// its nearest supported level; an effort the harness sends wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Honour the temperature a request sends, clamped to the model's range.
+    /// Off keeps the temperature locked to the model profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_request_temperature: bool,
+    /// Temperature used when a request sends none (only with the switch on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
 }
 
 impl Default for ClientPolicy {
@@ -97,6 +106,8 @@ impl Default for ClientPolicy {
             prefer_order: false,
             max_concurrent: None,
             reasoning_effort: None,
+            allow_request_temperature: false,
+            temperature: None,
         }
     }
 }
@@ -153,6 +164,15 @@ impl RoutingConfig {
             ));
         }
         for (client, policy) in &self.clients {
+            if policy
+                .temperature
+                .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
+            {
+                return Err("Client temperature must be between 0 and 2".into());
+            }
+            if RESERVED_CLIENT_NAMES.contains(&client.as_str()) {
+                return Err(format!("{client} is reserved for direct requests"));
+            }
             if client == "opencode_cli" {
                 return Err("opencode_cli shares the opencode routing policy".into());
             }
@@ -925,6 +945,7 @@ mod tests {
                 prefer_order: true,
                 max_concurrent: None,
                 reasoning_effort: None,
+                ..ClientPolicy::default()
             },
         );
         // The bot fell back to the laptop while the desktop was busy with a game.
@@ -1107,6 +1128,7 @@ mod tests {
                 prefer_order: false,
                 max_concurrent: None,
                 reasoning_effort: None,
+                ..ClientPolicy::default()
             },
         );
         assert!(candidates(&config, "opencode_cli", &snapshot, &needs, None).is_empty());
@@ -1374,6 +1396,30 @@ mod tests {
             );
             assert!(invalid.validate().is_err(), "{bad:?} must be rejected");
         }
+
+        let mut reserved = config.clone();
+        reserved.clients.insert(
+            "openai".into(),
+            ClientPolicy {
+                mode: RouteMode::Auto,
+                ..ClientPolicy::default()
+            },
+        );
+        assert!(reserved.validate().unwrap_err().contains("reserved"));
+
+        let mut hot = config.clone();
+        hot.clients.get_mut("recall_ocr").unwrap().temperature = Some(2.5);
+        assert!(hot.validate().unwrap_err().contains("temperature"));
+        hot.clients.get_mut("recall_ocr").unwrap().temperature = Some(0.4);
+        hot.clients
+            .get_mut("recall_ocr")
+            .unwrap()
+            .allow_request_temperature = true;
+        hot.validate().expect("temperature settings accepted");
+        let saved: RoutingConfig =
+            serde_json::from_value(serde_json::to_value(&hot).unwrap()).unwrap();
+        assert!(saved.policy("recall_ocr").allow_request_temperature);
+        assert_eq!(saved.policy("recall_ocr").temperature, Some(0.4));
 
         let mut crowded = config.clone();
         for i in 0..MAX_CONFIG_CLIENTS {

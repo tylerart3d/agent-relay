@@ -53,6 +53,17 @@ after the built-in harnesses, marked "(fleet.json)", and edits them like any oth
 policy. One client has one list; a program that needs two lists uses two clients.
 The routed `host/model` is returned in the `x-agentrelay-model` response header.
 
+### Request temperature (2.9.0)
+
+Relay normally replaces a request's temperature with the model profile's default.
+An Auto list can turn that off with `"allow_request_temperature": true`. Then the
+temperature a request sends is used; a request without one gets the list's
+`"temperature"` (0-2), else the profile default. Values are clamped to the
+profile's `inference_controls.temperature` `min` and `max`, never rejected. With
+the switch off, the list's `temperature` is ignored and the lock stays as before.
+Direct `/v1` host/model requests are always locked. Every generation response
+carries `x-agentrelay-temperature` with the value sent to the model.
+
 ## Selection and recovery
 
 Relay checks the API type, image capability, tool approval, context capacity,

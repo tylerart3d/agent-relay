@@ -1328,16 +1328,31 @@ async fn proxy_target_request(
     }
 
     let mut applied_effort = None;
+    let mut applied_temperature = None;
     let body = if is_generation_path(&request.path) {
-        let harness_effort = state
+        let policy = state
             .fleet
             .routing_config()
             .ok()
-            .and_then(|routing| routing.policy(&request.client).reasoning_effort);
-        match apply_inference_controls(&request.path, &request.body, profile, harness_effort) {
-            Ok((body, applied)) => {
-                applied_effort = applied;
-                body
+            .map(|routing| routing.policy(&request.client));
+        let harness_effort = policy.as_ref().and_then(|p| p.reasoning_effort);
+        // Direct /v1 requests ("openai") never get a client policy: always locked.
+        let temperature_policy = policy
+            .as_ref()
+            .filter(|_| request.client != "openai")
+            .map(TemperaturePolicy::from_client)
+            .unwrap_or_default();
+        match apply_inference_controls_with(
+            &request.path,
+            &request.body,
+            profile,
+            harness_effort,
+            &temperature_policy,
+        ) {
+            Ok(applied) => {
+                applied_effort = applied.effort;
+                applied_temperature = applied.temperature;
+                applied.body
             }
             Err(error) => {
                 return openai_error(StatusCode::BAD_REQUEST, "invalid_inference_controls", error)
@@ -1464,6 +1479,14 @@ async fn proxy_target_request(
         "x-agentrelay-route-mode",
         HeaderValue::from_static(if auto { "auto" } else { "pinned" }),
     );
+    if let Some(value) = applied_temperature
+        .map(format_temperature)
+        .and_then(|t| HeaderValue::from_str(&t).ok())
+    {
+        response
+            .headers_mut()
+            .insert("x-agentrelay-temperature", value);
+    }
     if let Some(effort) = applied_effort {
         response.headers_mut().insert(
             "x-agentrelay-reasoning",
@@ -1471,6 +1494,12 @@ async fn proxy_target_request(
         );
     }
     response
+}
+
+/// Header form of an applied temperature: up to three decimals, no trailing zeros.
+fn format_temperature(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Effort the client put on the request, if any.
@@ -1496,15 +1525,87 @@ fn requested_effort(payload: &Value) -> Option<ReasoningEffort> {
 /// one the harness sent, else the harness's saved level, else the model
 /// default, mapped to the nearest level the model supports; the reasoning
 /// limit always follows that level. Returns the body and the applied level.
+#[cfg(test)]
 fn apply_inference_controls(
     request_path: &str,
     body: &[u8],
     profile: &ModelProfile,
     harness_effort: Option<ReasoningEffort>,
 ) -> Result<(Vec<u8>, Option<ReasoningEffort>), String> {
+    apply_inference_controls_with(
+        request_path,
+        body,
+        profile,
+        harness_effort,
+        &TemperaturePolicy::default(),
+    )
+    .map(|applied| (applied.body, applied.effort))
+}
+
+/// A client policy's temperature settings (`allow_request_temperature`, `temperature`).
+#[derive(Clone, Copy, Debug, Default)]
+struct TemperaturePolicy {
+    allow_request: bool,
+    default: Option<f32>,
+}
+
+impl TemperaturePolicy {
+    fn from_client(policy: &crate::routing::ClientPolicy) -> Self {
+        Self {
+            allow_request: policy.allow_request_temperature,
+            default: policy.temperature,
+        }
+    }
+}
+
+struct AppliedControls {
+    body: Vec<u8>,
+    effort: Option<ReasoningEffort>,
+    temperature: Option<f64>,
+}
+
+/// Temperature order: the request's own value when the client allows it, else
+/// the client's default (only when allowed), else the model profile default.
+/// Allowed values are clamped to the profile's min/max, never rejected.
+fn select_temperature(
+    payload: &Value,
+    profile: Option<&crate::domain::TemperatureControls>,
+    policy: &TemperaturePolicy,
+) -> Option<f64> {
+    let requested = policy
+        .allow_request
+        .then(|| payload.get("temperature").and_then(Value::as_f64))
+        .flatten()
+        .filter(|t| t.is_finite());
+    let client_default = policy
+        .allow_request
+        .then_some(policy.default)
+        .flatten()
+        .map(f64::from);
+    let chosen = requested
+        .or(client_default)
+        .or_else(|| profile.and_then(|t| t.default).map(f64::from))?;
+    let min = profile.and_then(|t| t.min).map_or(0.0, f64::from);
+    let max = profile.and_then(|t| t.max).map(f64::from);
+    let clamped = chosen.max(min);
+    Some(max.map_or(clamped, |max| clamped.min(max.max(min))))
+}
+
+fn apply_inference_controls_with(
+    request_path: &str,
+    body: &[u8],
+    profile: &ModelProfile,
+    harness_effort: Option<ReasoningEffort>,
+    temperature_policy: &TemperaturePolicy,
+) -> Result<AppliedControls, String> {
     let controls = &profile.inference_controls;
-    if controls.thinking.is_none() && controls.temperature.is_none() {
-        return Ok((body.to_vec(), None));
+    let client_temperature = temperature_policy.allow_request;
+    if controls.thinking.is_none() && controls.temperature.is_none() && !client_temperature {
+        return Ok(AppliedControls {
+            body: body.to_vec(),
+            effort: None,
+            temperature: None,
+        });
     }
     let mut payload: Value = serde_json::from_slice(body)
         .map_err(|error| format!("request body must be JSON: {error}"))?;
@@ -1675,14 +1776,20 @@ fn apply_inference_controls(
         }
     }
 
-    // Temperature is locked to the model profile, replacing any client value.
-    if let Some(selected) = controls.temperature.as_ref().and_then(|t| t.default) {
-        let number = serde_json::Number::from_f64(f64::from(selected))
+    // Locked to the model profile unless the client policy allows request values.
+    let temperature =
+        select_temperature(&payload, controls.temperature.as_ref(), temperature_policy);
+    if let Some(selected) = temperature {
+        let number = serde_json::Number::from_f64(selected)
             .ok_or_else(|| "temperature must be a finite number".to_owned())?;
         payload["temperature"] = Value::Number(number);
     }
     serde_json::to_vec(&payload)
-        .map(|body| (body, applied))
+        .map(|body| AppliedControls {
+            body,
+            effort: applied,
+            temperature,
+        })
         .map_err(|error| format!("failed to apply inference controls: {error}"))
 }
 
@@ -2646,7 +2753,10 @@ mod tests {
                     default_budget: Some(-1),
                     effort_budgets: Default::default(),
                 }),
-                temperature: Some(crate::domain::TemperatureControls { default: Some(0.3) }),
+                temperature: Some(crate::domain::TemperatureControls {
+                    default: Some(0.3),
+                    ..Default::default()
+                }),
             },
         }
     }
@@ -2937,6 +3047,95 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["error"]["code"], "host_reclaimed");
         assert!(value.get("choices").is_none());
+    }
+
+    #[test]
+    fn client_temperature_is_honoured_only_when_its_policy_allows_it() {
+        let mut profile = reasoning_profile();
+        profile.inference_controls.temperature = Some(crate::domain::TemperatureControls {
+            default: Some(0.3),
+            min: Some(0.0),
+            max: Some(1.0),
+        });
+        let run = |body: &[u8], policy: TemperaturePolicy| {
+            let applied =
+                apply_inference_controls_with("chat/completions", body, &profile, None, &policy)
+                    .expect("apply");
+            let value: Value = serde_json::from_slice(&applied.body).expect("decode");
+            (value["temperature"].as_f64(), applied.temperature)
+        };
+        let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 0.000_001;
+        let sent = br#"{"model":"qwen","messages":[],"temperature":0.25}"#;
+        let none = br#"{"model":"qwen","messages":[]}"#;
+        let locked = TemperaturePolicy::default();
+        let allowed = TemperaturePolicy {
+            allow_request: true,
+            default: None,
+        };
+        let allowed_default = TemperaturePolicy {
+            allow_request: true,
+            default: Some(0.1),
+        };
+        // Locked (today's behaviour): the profile default replaces the request value.
+        let (body, header) = run(sent, locked);
+        assert!(close(body, 0.3) && close(header, 0.3));
+        // A locked client's own default is ignored too.
+        let (body, _) = run(
+            none,
+            TemperaturePolicy {
+                allow_request: false,
+                default: Some(0.9),
+            },
+        );
+        assert!(close(body, 0.3));
+        // Allowed: the request wins, else the client default, else the profile default.
+        assert!(close(run(sent, allowed).0, 0.25));
+        assert!(close(run(sent, allowed_default).0, 0.25));
+        assert!(close(run(none, allowed_default).0, 0.1));
+        assert!(close(run(none, allowed).0, 0.3));
+        // Out-of-range values are clamped to the profile bounds, not rejected.
+        let hot = br#"{"model":"qwen","messages":[],"temperature":1.7}"#;
+        let (body, header) = run(hot, allowed);
+        assert!(close(body, 1.0) && close(header, 1.0));
+        let cold = br#"{"model":"qwen","messages":[],"temperature":-0.5}"#;
+        assert!(close(run(cold, allowed).0, 0.0));
+        assert_eq!(format_temperature(0.3), "0.3");
+        assert_eq!(format_temperature(0.0), "0");
+        assert_eq!(format_temperature(1.0), "1");
+        assert_eq!(format_temperature(0.125), "0.125");
+    }
+
+    #[test]
+    fn a_client_without_profile_controls_may_still_set_its_temperature() {
+        let mut profile = reasoning_profile();
+        profile.inference_controls = Default::default();
+        let policy = TemperaturePolicy {
+            allow_request: true,
+            default: Some(0.2),
+        };
+        let applied = apply_inference_controls_with(
+            "chat/completions",
+            br#"{"model":"m","messages":[]}"#,
+            &profile,
+            None,
+            &policy,
+        )
+        .expect("apply");
+        let value: Value = serde_json::from_slice(&applied.body).unwrap();
+        assert!((value["temperature"].as_f64().unwrap() - 0.2).abs() < 0.000_001);
+        // Without the switch, a profile without controls passes the body through.
+        let untouched = apply_inference_controls(
+            "chat/completions",
+            br#"{"model":"m","messages":[],"temperature":0.7}"#,
+            &profile,
+            None,
+        )
+        .expect("apply")
+        .0;
+        assert_eq!(
+            untouched,
+            br#"{"model":"m","messages":[],"temperature":0.7}"#
+        );
     }
 
     #[test]

@@ -120,3 +120,20 @@ it("lists clients defined in fleet.json after the built-in harnesses", async () 
     mode: "auto", models: [{ model: "m1-pro/m1-running", tools: false }], minimum_context: 131072,
   });
 });
+
+it("saves a list's request-temperature switch and default", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<Harness initial={{ models: [], clients: {
+    recall_text: { mode: "auto", models: [], minimum_context: 65536 },
+  } }} save={save} />);
+  await user.selectOptions(screen.getByLabelText("Routing policy"), "recall_text");
+  expect(screen.queryByLabelText("Default temperature")).toBeNull();
+  await user.click(screen.getByLabelText("Allow request temperature"));
+  expect(save.mock.lastCall?.[0].clients.recall_text.allow_request_temperature).toBe(true);
+  const field = screen.getByLabelText("Default temperature");
+  await user.type(field, "0.2");
+  await user.tab();
+  await waitFor(() => expect(save.mock.lastCall?.[0].clients.recall_text.temperature).toBe(0.2));
+  expect(save.mock.lastCall?.[0].clients.recall_text.allow_request_temperature).toBe(true);
+});

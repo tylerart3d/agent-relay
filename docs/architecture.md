@@ -126,6 +126,11 @@ limited to 32 names of 1-32 lowercase letters, digits or underscores, and carry 
 launch integration. The bound keeps the client label in route telemetry finite.
 See [Auto routing](auto-routing.md#clients-defined-in-fleetjson-280).
 
+Temperature is locked to the model profile's default unless the client policy sets
+`allow_request_temperature` (2.9.0): then the request's value, else the policy's
+`temperature`, else the profile default, clamped to the profile's min/max. Direct
+`/v1` requests stay locked. The applied value is echoed in `x-agentrelay-temperature`.
+
 ## Manual mode (machine selection)
 
 Manual mode (stored as `pinned` for compatibility) routes a harness to a machine,

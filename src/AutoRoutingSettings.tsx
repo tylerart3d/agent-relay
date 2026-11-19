@@ -51,6 +51,11 @@ export function AutoRoutingSettings({ fleet, routing, save }: {
       </select></label>
       <label><input type="checkbox" disabled={busy} checked={inherited} onChange={(e) => updatePolicy({ models: e.target.checked ? null : [...routing.models] })} />Use shared approved models</label>
       <label><input type="checkbox" aria-label="Prefer listed order" disabled={busy} checked={policy.prefer_order ?? false} onChange={(e) => updatePolicy({ prefer_order: e.target.checked })} />Prefer listed order (return to the first eligible model instead of staying on a loaded one)</label>
+      <label><input type="checkbox" aria-label="Allow request temperature" disabled={busy} checked={policy.allow_request_temperature ?? false} onChange={(e) => updatePolicy({ allow_request_temperature: e.target.checked })} />Allow request temperature (otherwise each model's default is used)</label>
+      {policy.allow_request_temperature && <label>Default temperature<input type="number" aria-label="Default temperature" min={0} max={2} step={0.05} disabled={busy}
+        defaultValue={policy.temperature ?? ""} placeholder="model default" key={`${scope}-${policy.temperature ?? ""}`}
+        onBlur={(e) => { const raw = e.target.value.trim(); const value = raw === "" ? null : Math.min(2, Math.max(0, Number(raw)));
+          if (value === null || Number.isFinite(value)) { if (value !== (policy.temperature ?? null)) void updatePolicy({ temperature: value }); } }} /></label>}
       <label><input type="checkbox" aria-label="One request at a time" disabled={busy} checked={policy.max_concurrent === 1} onChange={(e) => updatePolicy({ max_concurrent: e.target.checked ? 1 : null })} />One request at a time (later requests wait for the running one, up to 10 minutes)</label>
     </>}
     <ol className="auto-approved-list">
