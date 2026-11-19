@@ -2,7 +2,15 @@ import { useState } from "react";
 import type { FleetSnapshot } from "./fleet";
 import { defaultPolicy, type ApprovedModel, type RoutingConfig } from "./routing";
 
-const clients = ["hermes", "hermes_cli", "opencode", "openbot", "codex", "claude_code", "pi", "copilot", "vscode"];
+const builtInClients = ["hermes", "hermes_cli", "opencode", "openbot", "codex", "claude_code", "pi", "copilot", "vscode"];
+
+// Clients added under routing.clients in fleet.json follow the built-in harnesses.
+export function routingClients(routing: RoutingConfig): string[] {
+  const configured = Object.keys(routing.clients)
+    .filter((id) => !builtInClients.includes(id) && id !== "opencode_cli")
+    .sort();
+  return [...builtInClients, ...configured];
+}
 
 // Every control saves immediately from the latest saved routing. A local draft would
 // silently drop unsaved edits and could overwrite changes made from another window.
@@ -34,7 +42,7 @@ export function AutoRoutingSettings({ fleet, routing, save }: {
     <p>Use approved loaded models first. Cold starts use idle machines, or drain explicitly reclaimable background models. Auto avoids Windows machines busy with other GPU apps. Switching never interrupts a reply. Changes save immediately.</p>
     <label>Routing policy<select aria-label="Routing policy" value={scope} onChange={(e) => setScope(e.target.value)}>
       <option value="shared">Shared approved models</option>
-      {clients.map((id) => <option key={id} value={id}>{id.replace(/_/g, " ")}{id === "opencode" ? " (GUI + CLI)" : ""}</option>)}
+      {routingClients(routing).map((id) => <option key={id} value={id}>{id.replace(/_/g, " ")}{id === "opencode" ? " (GUI + CLI)" : ""}{builtInClients.includes(id) ? "" : " (fleet.json)"}</option>)}
     </select></label>
     {!shared && <>
       <small>{policy.mode === "auto" ? "This harness uses Auto." : "This harness is pinned to one model."} Switch between Auto and a model from its row in the main menu.</small>

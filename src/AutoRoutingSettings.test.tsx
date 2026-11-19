@@ -103,3 +103,20 @@ it("makes reclamation opt-in and edits only local profiles without changing clie
   await user.click(checks[0]);
   expect(save.mock.lastCall?.[0].reclaimable_models).toEqual(["m1-pro/old-background"]);
 });
+
+it("lists clients defined in fleet.json after the built-in harnesses", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<Harness initial={{ models: [], clients: {
+    recall_ocr: { mode: "auto", models: [{ model: "m1-pro/m1-running", tools: false }], minimum_context: 65536 },
+  } }} save={save} />);
+  const options = Array.from((screen.getByLabelText("Routing policy") as HTMLSelectElement).options).map((o) => o.value);
+  expect(options[options.length - 1]).toBe("recall_ocr");
+  expect(options.indexOf("vscode")).toBeLessThan(options.indexOf("recall_ocr"));
+  await user.selectOptions(screen.getByLabelText("Routing policy"), "recall_ocr");
+  expect(screen.getByRole("option", { name: "recall ocr (fleet.json)" })).toBeTruthy();
+  await user.selectOptions(screen.getByLabelText("Auto minimum context"), "131072");
+  expect(save.mock.lastCall?.[0].clients.recall_ocr).toEqual({
+    mode: "auto", models: [{ model: "m1-pro/m1-running", tools: false }], minimum_context: 131072,
+  });
+});

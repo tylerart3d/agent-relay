@@ -120,6 +120,12 @@ forwarding. No session identifiers enter telemetry. Responses still include
 `X-AgentRelay-Model` and `X-AgentRelay-Route-Mode`. Response bytes remain streamed
 unchanged: Relay does not invent assistant tokens to reset a harness watchdog.
 
+Routing client names are the built-in harnesses plus clients defined only under
+`routing.clients` in `fleet.json` (2.8.0). Config-defined clients are Auto-only,
+limited to 32 names of 1-32 lowercase letters, digits or underscores, and carry no
+launch integration. The bound keeps the client label in route telemetry finite.
+See [Auto routing](auto-routing.md#clients-defined-in-fleetjson-280).
+
 ## Manual mode (machine selection)
 
 Manual mode (stored as `pinned` for compatibility) routes a harness to a machine,

@@ -69,7 +69,9 @@ impl FleetService {
     }
 
     pub(crate) fn note_route_choice(&self, client: &str, model: &str) {
-        if crate::routing::CLIENTS.contains(&client) {
+        // Bounded names only; Auto routing already required a configured policy.
+        if crate::routing::is_builtin_client(client) || crate::routing::is_valid_client_name(client)
+        {
             self.route_choices
                 .lock()
                 .expect("route choices poisoned")

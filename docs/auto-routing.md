@@ -26,6 +26,33 @@ OpenCode GUI and CLI share the `opencode` policy. Claude Code uses
 Loopback does not require authentication; a required client key can use
 `agentrelay-local`. Direct `/v1` host/model requests remain explicitly pinned.
 
+### Clients defined in fleet.json (2.8.0)
+
+A program that is not a built-in harness can get its own Auto list without a code
+change. Add an entry under `routing.clients` in the machine's `fleet.json`:
+
+```json
+"recall_ocr": {
+  "mode": "auto",
+  "models": [
+    {"model": "workstation/chandra-ocr-2-q8", "tools": false},
+    {"model": "m1-pro/chandra-ocr-2-q8", "tools": false}
+  ],
+  "minimum_context": 65536,
+  "max_concurrent": 4,
+  "reasoning_effort": "off"
+}
+```
+
+The program then uses `http://127.0.0.1:38475/clients/recall_ocr/v1` with model
+`agentrelay`. Names are 1-32 characters: a lowercase letter, then lowercase
+letters, digits or underscores. At most 32 such clients are allowed, they must use
+Auto mode, and they have no launch or setup integration. Relay rejects a
+`fleet.json` that breaks these rules. The Auto routing settings screen lists them
+after the built-in harnesses, marked "(fleet.json)", and edits them like any other
+policy. One client has one list; a program that needs two lists uses two clients.
+The routed `host/model` is returned in the `x-agentrelay-model` response header.
+
 ## Selection and recovery
 
 Relay checks the API type, image capability, tool approval, context capacity,

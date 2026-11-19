@@ -348,12 +348,12 @@ pub(crate) fn set_client_reasoning_effort(
     effort: Option<crate::domain::ReasoningEffort>,
 ) -> Result<crate::routing::ClientPolicy, String> {
     let client = crate::routing::canonical_client(client);
-    if !crate::routing::CLIENTS.contains(&client) {
-        return Err(format!("Unknown routing client: {client}"));
-    }
     let _guard = lock_config_updates()?;
     let path = config_dir.join(CONFIG_FILE_NAME);
     let mut config = read_config(&path)?;
+    if !config.routing.knows_client(client) {
+        return Err(format!("Unknown routing client: {client}"));
+    }
     let mut policy = config.routing.policy(client);
     policy.reasoning_effort = effort;
     config
@@ -1219,6 +1219,23 @@ mod tests {
         let cleared = read_config(&directory.join(CONFIG_FILE_NAME)).expect("read");
         assert_eq!(cleared.routing.policy("opencode").reasoning_effort, None);
         assert!(set_client_reasoning_effort(&directory, "nobody", high).is_err());
+        // A client defined in fleet.json keeps its Auto list when its level changes.
+        let path = directory.join(CONFIG_FILE_NAME);
+        let mut config = read_config(&path).expect("read");
+        config.routing.clients.insert(
+            "recall_ocr".into(),
+            crate::routing::ClientPolicy {
+                mode: crate::routing::RouteMode::Auto,
+                ..crate::routing::ClientPolicy::default()
+            },
+        );
+        write_config(&path, &config).expect("write");
+        let off = Some(crate::domain::ReasoningEffort::Off);
+        set_client_reasoning_effort(&directory, "recall_ocr", off).expect("save config client");
+        let saved = read_config(&path).expect("read");
+        let policy = saved.routing.policy("recall_ocr");
+        assert_eq!(policy.reasoning_effort, off);
+        assert_eq!(policy.mode, crate::routing::RouteMode::Auto);
         fs::remove_dir_all(directory).expect("remove test directory");
     }
 

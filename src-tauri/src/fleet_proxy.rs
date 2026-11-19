@@ -796,8 +796,14 @@ async fn models(State(state): State<ProxyState>) -> Json<ModelsResponse> {
 
 async fn client_models(State(state): State<ProxyState>, Path(client): Path<String>) -> Response {
     let snapshot = state.fleet.snapshot();
+    let config_client = state
+        .fleet
+        .routing_config()
+        .is_ok_and(|routing| routing.is_config_client(&client));
     let selected_model = match client_selected_model(&snapshot, &client) {
         Ok(selected_model) => selected_model,
+        // Clients defined in fleet.json are Auto only and have no saved route.
+        Err(_) if config_client => None,
         Err(error) => return openai_error(StatusCode::NOT_FOUND, "unknown_client", error),
     };
     let manual =

@@ -20,6 +20,23 @@ pub const CLIENTS: &[&str] = &[
     "vscode",
 ];
 
+/// Clients defined only in `fleet.json` (`routing.clients`). They have no launch or
+/// setup integration; they exist to give a program its own Auto list.
+pub const MAX_CONFIG_CLIENTS: usize = 32;
+
+pub fn is_builtin_client(client: &str) -> bool {
+    CLIENTS.contains(&client) || client == "opencode_cli"
+}
+
+/// Bounded, label-safe name: 1-32 characters, lowercase letter first, then
+/// lowercase letters, digits or underscores.
+pub fn is_valid_client_name(client: &str) -> bool {
+    let mut chars = client.chars();
+    (1..=32).contains(&client.len())
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
 pub fn canonical_client(client: &str) -> &str {
     if client == "opencode_cli" {
         "opencode"
@@ -103,6 +120,17 @@ impl RoutingConfig {
             .unwrap_or_default()
     }
 
+    /// A built-in harness, or a client defined in `routing.clients`.
+    pub fn knows_client(&self, client: &str) -> bool {
+        let client = canonical_client(client);
+        is_builtin_client(client) || self.clients.contains_key(client)
+    }
+
+    /// A client defined only in `routing.clients`, not a built-in harness.
+    pub fn is_config_client(&self, client: &str) -> bool {
+        !is_builtin_client(client) && self.clients.contains_key(client)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.reclaimable_models.len() > 256
             || self.reclaimable_models.iter().any(|id| {
@@ -114,9 +142,31 @@ impl RoutingConfig {
         {
             return Err("Reclaimable profiles must be bounded host/model identifiers".into());
         }
+        let config_clients = self
+            .clients
+            .keys()
+            .filter(|c| !is_builtin_client(c))
+            .count();
+        if config_clients > MAX_CONFIG_CLIENTS {
+            return Err(format!(
+                "Define at most {MAX_CONFIG_CLIENTS} routing clients beyond the built-in harnesses"
+            ));
+        }
         for (client, policy) in &self.clients {
-            if !CLIENTS.contains(&client.as_str()) {
-                return Err(format!("Unknown routing client: {client}"));
+            if client == "opencode_cli" {
+                return Err("opencode_cli shares the opencode routing policy".into());
+            }
+            if !is_builtin_client(client) {
+                if !is_valid_client_name(client) {
+                    return Err(format!(
+                        "Routing client names use 1-32 lowercase letters, digits or underscores, starting with a letter: {client}"
+                    ));
+                }
+                if policy.mode != RouteMode::Auto {
+                    return Err(format!(
+                        "Routing client {client} is defined only in fleet.json and must use Auto mode"
+                    ));
+                }
             }
             if !(16_384..=1_048_576).contains(&policy.minimum_context) {
                 return Err("Auto context must be between 16K and 1M tokens".into());
@@ -1276,5 +1326,65 @@ mod tests {
             rejection_message(&RoutingConfig::default(), "openbot", &snapshot, &needs)
                 .contains("No models approved")
         );
+    }
+
+    #[test]
+    fn config_defined_clients_get_their_own_auto_list() {
+        let (mut config, snapshot, needs) = fixture();
+        config.clients.insert(
+            "recall_ocr".into(),
+            ClientPolicy {
+                mode: RouteMode::Auto,
+                models: Some(vec![ApprovedModel {
+                    model: "laptop/qwen".into(),
+                    tools: true,
+                }]),
+                ..ClientPolicy::default()
+            },
+        );
+        config.validate().expect("config client accepted");
+        assert!(config.knows_client("recall_ocr"));
+        assert!(config.is_config_client("recall_ocr"));
+        assert!(!config.is_config_client("openbot"));
+        assert!(!config.knows_client("recall_text"));
+        assert_eq!(
+            candidates(&config, "recall_ocr", &snapshot, &needs, None),
+            vec!["laptop/qwen"]
+        );
+
+        let mut pinned = config.clone();
+        pinned.clients.get_mut("recall_ocr").unwrap().mode = RouteMode::Pinned;
+        assert!(pinned.validate().unwrap_err().contains("must use Auto"));
+
+        for bad in [
+            "Recall",
+            "1ocr",
+            "recall-ocr",
+            "",
+            &"x".repeat(33),
+            "opencode_cli",
+        ] {
+            let mut invalid = config.clone();
+            invalid.clients.insert(
+                bad.to_string(),
+                ClientPolicy {
+                    mode: RouteMode::Auto,
+                    ..ClientPolicy::default()
+                },
+            );
+            assert!(invalid.validate().is_err(), "{bad:?} must be rejected");
+        }
+
+        let mut crowded = config.clone();
+        for i in 0..MAX_CONFIG_CLIENTS {
+            crowded.clients.insert(
+                format!("extra_{i}"),
+                ClientPolicy {
+                    mode: RouteMode::Auto,
+                    ..ClientPolicy::default()
+                },
+            );
+        }
+        assert!(crowded.validate().unwrap_err().contains("at most"));
     }
 }
