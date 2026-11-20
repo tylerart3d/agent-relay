@@ -42,7 +42,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import { TrayMenu } from "./TrayMenu";
+import { hostSummary, TrayMenu } from "./TrayMenu";
 
 it("shows automatic GPU avoidance without flipping the operator switch", async () => {
   const previous = tauri.invoke.getMockImplementation()!;
@@ -359,4 +359,14 @@ it("shows a harness's saved thinking level on its chip", async () => {
   });
   render(<TrayMenu />);
   expect(await screen.findByText("Auto · 2 queued · medium")).toBeTruthy();
+});
+
+describe("hostSummary", () => {
+  it("shows a held model with its hold time ahead of the reserved notice", () => {
+    const host = testFleet().hosts[1];
+    const held = { ...host, reclaim: { models: ["ocr"], target: null, active_requests: 0, reserved: true, held_until_ms: Date.now() + 600_000 } };
+    expect(hostSummary(held)).toMatch(new RegExp(`^${host.loaded_model_id} · held until `));
+    const released = { ...held, reclaim: { ...held.reclaim, held_until_ms: undefined } };
+    expect(hostSummary(released)).toBe("Reserved for interactive use");
+  });
 });

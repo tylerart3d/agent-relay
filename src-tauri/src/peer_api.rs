@@ -152,6 +152,9 @@ pub async fn serve(
         .route("/api/v1/control/release-auto", post(release_auto))
         .route("/api/v1/control/reload", post(reload_model))
         .route("/api/v1/control/unload", post(unload_models))
+        .route("/api/v1/control/hold", post(hold_model))
+        .route("/api/v1/control/hold-renew", post(renew_hold))
+        .route("/api/v1/control/hold-release", post(release_hold))
         .route("/api/v1/harnesses", get(harness_statuses))
         .route("/api/v1/harness/configure", post(configure_harness))
         .route("/api/v1/harness/hermes/deliver", post(deliver_hermes))
@@ -547,7 +550,63 @@ async fn unload_models(
     State(state): State<PeerServerState>,
     Json(request): Json<UnloadModelsRequest>,
 ) -> Response {
-    control_response(state.llama_swap.unload_models(request.force).await)
+    control_response(state.llama_swap.unload_models_guarded(&request).await)
+}
+
+/// Holds answer 200 with a grant, or 404/409 with `{"error": "<code>: <message>"}`.
+fn hold_response(result: Result<(String, String, u64), String>) -> Response {
+    match result {
+        Ok((hold_id, model, expires_at_ms)) => Json(crate::domain::HoldGrant {
+            hold_id,
+            model,
+            expires_at_ms,
+        })
+        .into_response(),
+        Err(error) => {
+            let status = if error.starts_with("hold_not_found") {
+                StatusCode::NOT_FOUND
+            } else if error.starts_with("not_loaded") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(ApiError { error })).into_response()
+        }
+    }
+}
+
+async fn hold_model(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::HoldRequest>,
+) -> Response {
+    let result = state
+        .llama_swap
+        .hold_model(&request.model, request.seconds)
+        .await
+        .map(|(id, until)| (id, request.model.clone(), until));
+    hold_response(result)
+}
+
+async fn renew_hold(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::HoldRenewRequest>,
+) -> Response {
+    let result = state
+        .llama_swap
+        .renew_hold(&request.hold_id, request.seconds)
+        .await
+        .map(|(model, until)| (request.hold_id.clone(), model, until));
+    hold_response(result)
+}
+
+async fn release_hold(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::HoldReleaseRequest>,
+) -> Response {
+    match state.llama_swap.release_hold(&request.hold_id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::NOT_FOUND, Json(ApiError { error })).into_response(),
+    }
 }
 
 async fn reload_model(

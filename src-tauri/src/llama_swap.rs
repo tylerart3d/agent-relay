@@ -69,6 +69,8 @@ pub struct LlamaSwapSupervisor {
     availability_update: Mutex<()>,
     pub(crate) admissions: Arc<crate::admission::Admissions>,
     background_wait: Mutex<BackgroundWait>,
+    /// True while the hold keep-alive loop runs.
+    hold_keepalive: std::sync::atomic::AtomicBool,
     telemetry: SharedTelemetry,
 }
 
@@ -84,6 +86,17 @@ const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const FOREGROUND_RELEASE_AFTER: Duration = Duration::from_secs(180);
 #[cfg(test)]
 const FOREGROUND_RELEASE_AFTER: Duration = Duration::from_millis(300);
+/// How often a held model's llama-swap idle timer is refreshed; far below any TTL.
+#[cfg(not(test))]
+const HOLD_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const HOLD_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Wall-clock milliseconds for a future `Instant`.
+fn instant_to_ms(at: Instant) -> u64 {
+    crate::fleet::now_ms() + at.saturating_duration_since(Instant::now()).as_millis() as u64
+}
+
 /// Off releases memory only after admitted work finishes; it never cancels.
 #[cfg(not(test))]
 const OFF_RELEASE_POLL: Duration = Duration::from_secs(1);
@@ -160,6 +173,7 @@ impl LlamaSwapSupervisor {
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             availability_update: Mutex::new(()),
             background_wait: Mutex::new(BackgroundWait::default()),
+            hold_keepalive: std::sync::atomic::AtomicBool::new(false),
             telemetry,
         })
     }
@@ -422,6 +436,7 @@ impl LlamaSwapSupervisor {
                 return Ok(false);
             };
             if profile.kind != WorkloadKind::Text
+                || self.admissions.held_until(id).is_some()
                 || self.admissions.model_or_reclaim_busy(id)
                 || self
                     .inflight
@@ -1238,15 +1253,157 @@ impl LlamaSwapSupervisor {
     }
 
     pub async fn unload_models(&self, force: bool) -> Result<ControlOutcome, String> {
+        self.unload_models_guarded(&crate::domain::UnloadModelsRequest {
+            force,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Unload with the optional model guard and hold check of routing version 5.
+    pub async fn unload_models_guarded(
+        &self,
+        request: &crate::domain::UnloadModelsRequest,
+    ) -> Result<ControlOutcome, String> {
+        let force = request.force;
         let started = Instant::now();
         let model_id = self
             .local_host_status()
             .ok()
             .and_then(|host| host.loaded_model_id);
         let _lifecycle_guard = self.lifecycle.lock().await;
-        let result = self.unload_models_inner(force).await;
+        let result = match self.unload_refusal(request) {
+            Some(refusal) => Ok(self.outcome(ControlState::Conflict, refusal)),
+            None => self.unload_models_inner(force).await,
+        };
+        if result
+            .as_ref()
+            .is_ok_and(|o| o.state == ControlState::Applied)
+        {
+            self.admissions.retain_holds_for(None);
+        }
         self.record_lifecycle("unload", model_id.as_deref(), force, started, &result);
         result
+    }
+
+    /// Why a guarded unload must not proceed. Checked under the lifecycle lock.
+    fn unload_refusal(&self, request: &crate::domain::UnloadModelsRequest) -> Option<String> {
+        let loaded = self.local_host_status().ok()?.loaded_model_id;
+        if let Some(expected) = request.model.as_deref() {
+            if loaded.as_deref() != Some(expected) {
+                return Some(format!(
+                    "model_not_loaded: {expected} is not the loaded model; nothing was unloaded"
+                ));
+            }
+        }
+        if request.respect_holds && !request.force {
+            if let Some(id) = loaded.as_deref() {
+                if self.admissions.held_until(id).is_some() {
+                    return Some(format!("held: {id} is held; nothing was unloaded"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Hold the loaded `model` for `seconds` (capped). Refused unless it is the
+    /// loaded model. While held, Relay keeps llama-swap's idle timer from
+    /// expiring and the model is never Auto-swapped or released for background work.
+    pub(crate) async fn hold_model(
+        self: &Arc<Self>,
+        model: &str,
+        seconds: u64,
+    ) -> Result<(String, u64), String> {
+        let _lifecycle_guard = self.lifecycle.lock().await;
+        let loaded = self.local_host_status()?.loaded_model_id;
+        if loaded.as_deref() != Some(model) {
+            return Err(format!("not_loaded: {model} is not loaded on this host"));
+        }
+        let (id, expires) = self
+            .admissions
+            .add_hold(model, Duration::from_secs(seconds.max(1)));
+        self.touch_model(model).await;
+        self.start_hold_keepalive();
+        Ok((id, instant_to_ms(expires)))
+    }
+
+    pub(crate) async fn renew_hold(&self, id: &str, seconds: u64) -> Result<(String, u64), String> {
+        let loaded = self.local_host_status()?.loaded_model_id;
+        self.admissions.retain_holds_for(loaded.as_deref());
+        self.admissions
+            .renew_hold(id, Duration::from_secs(seconds.max(1)))
+            .map(|(model, expires)| (model, instant_to_ms(expires)))
+            .ok_or_else(|| {
+                "hold_not_found: the hold lapsed, was released, or its model unloaded".into()
+            })
+    }
+
+    /// Release a hold. Idle unload then counts from now, so the model keeps its
+    /// full idle time after the holder finishes.
+    pub(crate) async fn release_hold(&self, id: &str) -> Result<String, String> {
+        let model = self
+            .admissions
+            .release_hold(id)
+            .ok_or("hold_not_found: the hold lapsed or was already released")?;
+        self.touch_model(&model).await;
+        Ok(model)
+    }
+
+    /// Reset llama-swap's idle timer for a loaded model without inference or a
+    /// load. llama-swap updates last use for any request it dispatches to a
+    /// model, and refuses file-like `/upstream` paths (its default
+    /// `upstream.ignorePaths`) for a model that is not loaded, so this can never
+    /// start a model. The runtime answers 404; only the dispatch matters.
+    async fn touch_model(&self, model: &str) {
+        let url = format!(
+            "{}/upstream/{}/agentrelay-hold.json",
+            self.endpoint.trim_end_matches('/'),
+            urlencoding::encode(model)
+        );
+        if let Err(error) = self
+            .control_client
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            eprintln!("hold keep-alive for {model} failed: {error}");
+        }
+    }
+
+    /// One loop per supervisor while any hold exists: drop holds whose model is
+    /// gone and keep the held model's idle timer fresh.
+    fn start_hold_keepalive(self: &Arc<Self>) {
+        if self
+            .hold_keepalive
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HOLD_KEEPALIVE_INTERVAL).await;
+                let loaded = supervisor
+                    .local_host_status()
+                    .ok()
+                    .and_then(|h| h.loaded_model_id);
+                supervisor.admissions.retain_holds_for(loaded.as_deref());
+                if !supervisor.admissions.has_holds() {
+                    supervisor
+                        .hold_keepalive
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    // A hold added between the check and the store restarts the loop.
+                    if supervisor.admissions.has_holds() {
+                        supervisor.start_hold_keepalive();
+                    }
+                    return;
+                }
+                if let Some(model) = loaded {
+                    supervisor.touch_model(&model).await;
+                }
+            }
+        });
     }
 
     async fn unload_models_inner(&self, force: bool) -> Result<ControlOutcome, String> {
@@ -3169,7 +3326,10 @@ mod tests {
             .await
             .unwrap_err()
             .contains("host_occupied"));
-        assert_eq!(fleet.local_peer_status().routing_version, 4);
+        assert_eq!(
+            fleet.local_peer_status().routing_version,
+            crate::fleet::ROUTING_VERSION
+        );
         // Simulated native TTL unload opens background admission without any cooldown.
         *loaded.lock().unwrap() = String::new();
         supervisor.sync_inventory().await.unwrap();
@@ -3283,6 +3443,140 @@ mod tests {
         drop(reply);
         // Nothing was unloaded by the check itself; the load path does that.
         assert!(events.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_held_model_stays_resident_until_released_or_unloaded_by_hand() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let loaded = Arc::new(Mutex::new("chat".to_owned()));
+        let touches = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/v1/models", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                Json(serde_json::json!({"data":[
+                    {"id":"ocr","status":{"value":if current=="ocr" {"loaded"} else {"unloaded"}},"meta":{"llamaswap":{"runtime":"llama.cpp","priority":"background"}}},
+                    {"id":"chat","status":{"value":if current=="chat" {"loaded"} else {"unloaded"}},"meta":{"llamaswap":{"runtime":"strata"}}}
+                ]}))
+            }}}))
+            .route("/running", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                let running: Vec<Value> = if current.is_empty() { vec![] } else {
+                    vec![serde_json::json!({"model":current,"state":"ready","proxy":format!("http://{address}")})]
+                };
+                Json(serde_json::json!({"running":running}))
+            }}}))
+            .route("/upstream/{*path}", get({let touches=touches.clone(); move |axum::extract::Path(path):axum::extract::Path<String>| {
+                let touches=touches.clone(); async move { touches.lock().unwrap().push(path); axum::http::StatusCode::NOT_FOUND }
+            }}))
+            .route("/api/models/unload", post({let loaded=loaded.clone(); move || {
+                let loaded=loaded.clone(); async move { *loaded.lock().unwrap()=String::new(); "ok" }
+            }}));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = std::env::temp_dir().join(format!("relay-hold-{}", uuid::Uuid::new_v4()));
+        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
+        config.llama_swap.listen_address = address.to_string();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(
+                &config.llama_swap,
+                &directory,
+                fleet.clone(),
+                Arc::new(TelemetryStore::new(&directory).unwrap()),
+            )
+            .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        let local = || {
+            let snapshot = fleet.snapshot();
+            snapshot
+                .hosts
+                .into_iter()
+                .find(|h| h.id == snapshot.local_host_id)
+                .unwrap()
+        };
+        let occupied = |r: Result<(), String>| r.unwrap_err().starts_with("host_occupied");
+
+        // Auto loaded it and it went idle: normally anything may replace it.
+        supervisor.admissions.set_auto_loaded(Some("chat"));
+        tokio::time::sleep(crate::admission::AUTO_SWAP_IDLE + Duration::from_millis(50)).await;
+        assert!(local().reclaim.auto_idle);
+
+        // Only the loaded model can be held.
+        assert!(supervisor
+            .hold_model("ocr", 600)
+            .await
+            .unwrap_err()
+            .starts_with("not_loaded"));
+        let (hold, until) = supervisor.hold_model("chat", 600).await.unwrap();
+        assert!(until > crate::fleet::now_ms() + 590_000);
+        let host = local();
+        assert!(
+            !host.reclaim.auto_idle,
+            "a held model is never idle-swappable"
+        );
+        assert!(
+            host.reclaim.reserved,
+            "background work stays off a held host"
+        );
+        assert!(host.reclaim.held_until_ms.is_some());
+        assert!(occupied(supervisor.check_background_residency("ocr").await));
+        // The keep-alive reaches the model's own upstream path, never a load path.
+        tokio::time::sleep(HOLD_KEEPALIVE_INTERVAL * 3).await;
+        let seen = touches.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "keep-alive touches: {seen:?}");
+        assert!(seen.iter().all(|p| p == "chat/agentrelay-hold.json"));
+
+        // Agents cannot unload it; a guard naming another model never unloads.
+        let guarded = |model: Option<&str>| crate::domain::UnloadModelsRequest {
+            force: false,
+            model: model.map(str::to_owned),
+            respect_holds: true,
+        };
+        let refused = supervisor
+            .unload_models_guarded(&guarded(Some("ocr")))
+            .await
+            .unwrap();
+        assert_eq!(refused.state, ControlState::Conflict);
+        assert!(refused.message.starts_with("model_not_loaded"));
+        let refused = supervisor
+            .unload_models_guarded(&guarded(None))
+            .await
+            .unwrap();
+        assert!(refused.message.starts_with("held"));
+        assert_eq!(*loaded.lock().unwrap(), "chat");
+
+        // Renew and release; afterwards it is idle-swappable again.
+        assert!(supervisor.renew_hold(&hold, 60).await.is_ok());
+        supervisor.release_hold(&hold).await.unwrap();
+        assert!(supervisor
+            .release_hold(&hold)
+            .await
+            .unwrap_err()
+            .starts_with("hold_not_found"));
+        assert!(local().reclaim.auto_idle);
+        assert!(local().reclaim.held_until_ms.is_none());
+
+        // A human unload (tray, CLI) always wins and ends the hold.
+        let (hold, _) = supervisor.hold_model("chat", 600).await.unwrap();
+        let outcome = supervisor.unload_models(false).await.unwrap();
+        assert_eq!(outcome.state, ControlState::Applied);
+        assert!(supervisor
+            .renew_hold(&hold, 60)
+            .await
+            .unwrap_err()
+            .starts_with("hold_not_found"));
         server.abort();
     }
 

@@ -283,3 +283,45 @@ An idle Auto-loaded foreground model (no requests for 5 minutes) yields to
 background work as of 2.9.1. Before that, background requests routed through an
 Auto list were refused until the foreground model unloaded on its TTL, because
 the 3-minute starvation release only starts when a request reaches the host.
+
+## Holds and model-guarded unload (2.10.0)
+
+A **hold** keeps a loaded model resident while another job uses the other
+machine. Recall holds OpenBot's model for the length of an OCR batch so that
+background work and recall's own text model can only load on the other machine.
+
+```text
+POST   /api/v1/holds                  {"client": "openbot", "seconds": 600}
+                                      or {"model": "<host>/<model>", "seconds": 600}
+POST   /api/v1/holds/{hold_id}/renew  {"seconds": 600}
+DELETE /api/v1/holds/{hold_id}
+```
+
+- A grant is `200 {"hold_id", "model": "<host>/<model>", "expires_at_ms"}`. The
+  hold ID carries its host (`<host>~<id>`); the peer that runs the model owns it.
+- `client` names an Auto client; Relay holds that client's last routed model
+  (the `routes` map in `GET /api/v1/status`). Refusals carry a `code`:
+  `not_loaded` and `no_recent_route` (409: nothing held), `hold_not_found`
+  (404: lapsed, released or its model unloaded), `peer_outdated`, `host_offline`.
+- One call holds for at most 900 seconds. Holders renew; a crashed holder's hold
+  lapses by itself.
+- While held, the model is never Auto-swapped, never displaced by background
+  work, never released by the 3-minute starvation rule, and llama-swap's idle
+  TTL does not expire. Relay refreshes the TTL every 60 seconds with a GET on
+  `/upstream/<model>/agentrelay-hold.json`: llama-swap records last use for any
+  request it dispatches, and its default `upstream.ignorePaths` refuses such a
+  file-like path for a model that is not loaded, so the refresh never starts one.
+- Release touches the model once, so idle unload counts from the release and the
+  model keeps its full TTL.
+- Human controls always win: the tray's Unload, the Off switch, a forced unload
+  and any manual load end the hold.
+
+`POST /api/v1/control/unload` accepts `"model": "<profile>"`. Relay then unloads
+only when that profile is the loaded one (`409 model_not_loaded` otherwise), and
+a non-forced unload through this API never removes a held model (`409 held`).
+Peers below routing version 5 would ignore the guard, so Relay refuses a guarded
+unload for them (`peer_outdated`).
+
+`GET /api/v1/status` adds `routes`: each Auto client's last routed
+`<host>/<model>`, kept per client in memory until Relay restarts. The host's
+`reclaim.held_until_ms` reports an active hold; the tray shows "held until".

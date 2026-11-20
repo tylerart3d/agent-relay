@@ -116,6 +116,12 @@ pub async fn serve(
         .route("/api/v1/manage", post(manage_cli))
         .route("/api/v1/control/load", post(fleet_load_model))
         .route("/api/v1/control/unload", post(fleet_unload_models))
+        .route("/api/v1/holds", post(fleet_hold))
+        .route("/api/v1/holds/{hold_id}/renew", post(fleet_renew_hold))
+        .route(
+            "/api/v1/holds/{hold_id}",
+            axum::routing::delete(fleet_release_hold),
+        )
         .route("/metrics", get(prometheus_metrics))
         .route(
             "/api/comfy/{host_id}/{model_id}/{*path}",
@@ -244,8 +250,22 @@ async fn routing_waiting(
     Json(state.fleet.routing_waiting.snapshot())
 }
 
-async fn fleet_status(State(state): State<ProxyState>) -> Json<crate::domain::FleetSnapshot> {
-    Json(state.fleet.refresh().await)
+/// Fleet snapshot plus `routes`: each Auto client's last routed `host/model`.
+async fn fleet_status(State(state): State<ProxyState>) -> Json<Value> {
+    let snapshot = state.fleet.refresh().await;
+    Json(status_with_routes(snapshot, state.fleet.route_choices()))
+}
+
+fn status_with_routes(
+    snapshot: impl Serialize,
+    routes: std::collections::HashMap<String, String>,
+) -> Value {
+    let mut value = serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        let routes: std::collections::BTreeMap<String, String> = routes.into_iter().collect();
+        object.insert("routes".into(), serde_json::json!(routes));
+    }
+    value
 }
 
 async fn prometheus_metrics(State(state): State<ProxyState>) -> Response {
@@ -648,20 +668,230 @@ async fn fleet_unload_models(
         return management_error(StatusCode::SERVICE_UNAVAILABLE, refusal);
     }
 
+    // Agents use this API: a non-forced unload never removes a held model.
+    let unload = UnloadModelsRequest {
+        force: request.force,
+        model: request.model.clone(),
+        respect_holds: true,
+    };
     let result = if state.fleet.is_local_host(&request.host_id) {
-        state.llama_swap.unload_models(request.force).await
+        state.llama_swap.unload_models_guarded(&unload).await
     } else {
+        // Older peers ignore the guard and would unload whatever is loaded.
+        if request.model.is_some() && host.routing_version < crate::fleet::HOLD_ROUTING_VERSION {
+            return management_error(
+                StatusCode::CONFLICT,
+                format!(
+                    "peer_outdated: {} needs Agent Relay 2.10.0 for a model-guarded unload",
+                    host.display_name
+                ),
+            );
+        }
         state
             .fleet
-            .request_peer_unload(
-                &request.host_id,
-                &UnloadModelsRequest {
-                    force: request.force,
-                },
-            )
+            .request_peer_unload(&request.host_id, &unload)
             .await
     };
     management_control_response(&state, result).await
+}
+
+#[derive(Deserialize)]
+struct FleetHoldRequest {
+    /// Hold this Auto client's last routed model (e.g. "openbot").
+    #[serde(default)]
+    client: Option<String>,
+    /// Or name it as `host/model`, as in `x-agentrelay-model`.
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "default_fleet_hold_seconds")]
+    seconds: u64,
+}
+
+fn default_fleet_hold_seconds() -> u64 {
+    600
+}
+
+#[derive(Deserialize)]
+struct FleetRenewRequest {
+    #[serde(default = "default_fleet_hold_seconds")]
+    seconds: u64,
+}
+
+fn hold_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let message = message.into();
+    (
+        status,
+        Json(serde_json::json!({"error": format!("{code}: {message}"), "code": code})),
+    )
+        .into_response()
+}
+
+/// Map a `<code>: <message>` refusal from the supervisor or a peer.
+fn hold_refusal(error: &str) -> Response {
+    let (code, message) = error
+        .split_once(':')
+        .map(|(c, m)| (c.trim(), m.trim()))
+        .unwrap_or(("hold_failed", error));
+    let status = match code {
+        "hold_not_found" => StatusCode::NOT_FOUND,
+        "not_loaded" | "no_recent_route" | "peer_outdated" | "host_offline" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    hold_error(status, code, message)
+}
+
+/// Fleet hold IDs carry their host: `<host>~<peer hold id>`.
+fn split_hold_id(id: &str) -> Option<(&str, &str)> {
+    id.split_once('~')
+        .filter(|(h, i)| !h.is_empty() && !i.is_empty())
+}
+
+fn hold_grant(host: &str, hold_id: &str, model: &str, expires_at_ms: u64) -> Response {
+    Json(crate::domain::HoldGrant {
+        hold_id: format!("{host}~{hold_id}"),
+        model: format!("{host}/{model}"),
+        expires_at_ms,
+    })
+    .into_response()
+}
+
+/// Forward a hold call to a peer that supports holds.
+async fn peer_hold_call<T: Serialize>(
+    state: &ProxyState,
+    host_id: &str,
+    action: &str,
+    body: &T,
+) -> Result<(u16, Value), Response> {
+    let snapshot = state.fleet.snapshot();
+    let Some(host) = snapshot.hosts.iter().find(|h| h.id == host_id) else {
+        return Err(hold_error(
+            StatusCode::NOT_FOUND,
+            "hold_not_found",
+            "unknown host",
+        ));
+    };
+    if host.connection == ConnectionState::Offline {
+        return Err(hold_error(
+            StatusCode::CONFLICT,
+            "host_offline",
+            format!("{} is offline", host.display_name),
+        ));
+    }
+    if host.routing_version < crate::fleet::HOLD_ROUTING_VERSION {
+        return Err(hold_error(
+            StatusCode::CONFLICT,
+            "peer_outdated",
+            format!("{} needs Agent Relay 2.10.0 for holds", host.display_name),
+        ));
+    }
+    state
+        .fleet
+        .request_peer_hold(host_id, action, body)
+        .await
+        .map_err(|e| hold_error(StatusCode::BAD_GATEWAY, "hold_failed", e))
+}
+
+fn peer_error(body: &Value) -> Response {
+    hold_refusal(
+        body["error"]
+            .as_str()
+            .unwrap_or("hold_failed: peer refused"),
+    )
+}
+
+async fn fleet_hold(
+    State(state): State<ProxyState>,
+    Json(request): Json<FleetHoldRequest>,
+) -> Response {
+    let target = match (&request.model, &request.client) {
+        (Some(model), _) => model.clone(),
+        (None, Some(client)) => match state.fleet.route_choices().get(client) {
+            Some(model) => model.clone(),
+            None => {
+                return hold_error(
+                    StatusCode::CONFLICT,
+                    "no_recent_route",
+                    format!("{client} has no Auto route since Relay started"),
+                )
+            }
+        },
+        (None, None) => {
+            return management_error(StatusCode::BAD_REQUEST, "name a client or a host/model")
+        }
+    };
+    let Some((host_id, model)) = target.split_once('/') else {
+        return management_error(StatusCode::BAD_REQUEST, "model must be host/model");
+    };
+    if state.fleet.is_local_host(host_id) {
+        return match state.llama_swap.hold_model(model, request.seconds).await {
+            Ok((id, until)) => hold_grant(host_id, &id, model, until),
+            Err(error) => hold_refusal(&error),
+        };
+    }
+    let body = crate::domain::HoldRequest {
+        model: model.to_owned(),
+        seconds: request.seconds,
+    };
+    match peer_hold_call(&state, host_id, "hold", &body).await {
+        Ok((200, value)) => match serde_json::from_value::<crate::domain::HoldGrant>(value) {
+            Ok(grant) => hold_grant(host_id, &grant.hold_id, model, grant.expires_at_ms),
+            Err(e) => hold_error(StatusCode::BAD_GATEWAY, "hold_failed", e.to_string()),
+        },
+        Ok((_, value)) => peer_error(&value),
+        Err(response) => response,
+    }
+}
+
+async fn fleet_renew_hold(
+    State(state): State<ProxyState>,
+    Path(hold_id): Path<String>,
+    body: Option<Json<FleetRenewRequest>>,
+) -> Response {
+    let seconds = body.map_or(default_fleet_hold_seconds(), |Json(b)| b.seconds);
+    let Some((host_id, id)) = split_hold_id(&hold_id) else {
+        return hold_error(StatusCode::NOT_FOUND, "hold_not_found", "unknown hold id");
+    };
+    if state.fleet.is_local_host(host_id) {
+        return match state.llama_swap.renew_hold(id, seconds).await {
+            Ok((model, until)) => hold_grant(host_id, id, &model, until),
+            Err(error) => hold_refusal(&error),
+        };
+    }
+    let body = crate::domain::HoldRenewRequest {
+        hold_id: id.to_owned(),
+        seconds,
+    };
+    match peer_hold_call(&state, host_id, "hold-renew", &body).await {
+        Ok((200, value)) => match serde_json::from_value::<crate::domain::HoldGrant>(value) {
+            Ok(grant) => hold_grant(host_id, id, &grant.model, grant.expires_at_ms),
+            Err(e) => hold_error(StatusCode::BAD_GATEWAY, "hold_failed", e.to_string()),
+        },
+        Ok((_, value)) => peer_error(&value),
+        Err(response) => response,
+    }
+}
+
+async fn fleet_release_hold(
+    State(state): State<ProxyState>,
+    Path(hold_id): Path<String>,
+) -> Response {
+    let Some((host_id, id)) = split_hold_id(&hold_id) else {
+        return hold_error(StatusCode::NOT_FOUND, "hold_not_found", "unknown hold id");
+    };
+    if state.fleet.is_local_host(host_id) {
+        return match state.llama_swap.release_hold(id).await {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => hold_refusal(&error),
+        };
+    }
+    let body = crate::domain::HoldReleaseRequest {
+        hold_id: id.to_owned(),
+    };
+    match peer_hold_call(&state, host_id, "hold-release", &body).await {
+        Ok((204, _)) | Ok((200, _)) => StatusCode::NO_CONTENT.into_response(),
+        Ok((_, value)) => peer_error(&value),
+        Err(response) => response,
+    }
 }
 
 async fn management_control_response(
@@ -2944,6 +3174,73 @@ mod tests {
         assert_eq!(unload_refusal(&host), None);
         host.connection = ConnectionState::Offline;
         assert!(unload_refusal(&host).unwrap().contains("offline"));
+    }
+
+    #[test]
+    fn hold_ids_carry_their_host_and_refusals_keep_their_codes() {
+        assert_eq!(split_hold_id("m1-pro~abc"), Some(("m1-pro", "abc")));
+        assert_eq!(split_hold_id("abc"), None);
+        assert_eq!(split_hold_id("~abc"), None);
+        assert_eq!(split_hold_id("m1-pro~"), None);
+        for (error, status, code) in [
+            (
+                "hold_not_found: gone",
+                StatusCode::NOT_FOUND,
+                "hold_not_found",
+            ),
+            (
+                "not_loaded: chat is not loaded",
+                StatusCode::CONFLICT,
+                "not_loaded",
+            ),
+            (
+                "no_recent_route: none",
+                StatusCode::CONFLICT,
+                "no_recent_route",
+            ),
+            ("peer_outdated: old", StatusCode::CONFLICT, "peer_outdated"),
+            ("something odd", StatusCode::BAD_GATEWAY, "hold_failed"),
+        ] {
+            let response = hold_refusal(error);
+            assert_eq!(response.status(), status, "{error}");
+            let body = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(axum::body::to_bytes(response.into_body(), 4096))
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], code);
+            assert!(body["error"].as_str().unwrap().starts_with(code));
+        }
+    }
+
+    #[test]
+    fn status_lists_each_clients_last_route() {
+        let snapshot = serde_json::json!({"hosts": []});
+        let routes = std::collections::HashMap::from([
+            ("openbot".to_owned(), "workstation/qwen".to_owned()),
+            ("recall_text".to_owned(), "m1-pro/qwen-recall".to_owned()),
+        ]);
+        let value = status_with_routes(snapshot, routes);
+        assert_eq!(value["routes"]["openbot"], "workstation/qwen");
+        assert_eq!(value["routes"]["recall_text"], "m1-pro/qwen-recall");
+        assert!(value["hosts"].is_array());
+    }
+
+    #[test]
+    fn hold_requests_name_a_client_or_a_model_with_a_default_duration() {
+        let by_client: FleetHoldRequest =
+            serde_json::from_value(serde_json::json!({"client": "openbot"})).unwrap();
+        assert_eq!(by_client.client.as_deref(), Some("openbot"));
+        assert_eq!(by_client.seconds, 600);
+        let by_model: FleetHoldRequest =
+            serde_json::from_value(serde_json::json!({"model": "m1-pro/q", "seconds": 60}))
+                .unwrap();
+        assert_eq!(by_model.model.as_deref(), Some("m1-pro/q"));
+        assert_eq!(by_model.seconds, 60);
+        // A guarded unload from an older client body still parses.
+        let unload: FleetUnloadModelsRequest =
+            serde_json::from_value(serde_json::json!({"host_id": "m1-pro"})).unwrap();
+        assert!(unload.model.is_none() && !unload.force);
     }
 
     #[test]

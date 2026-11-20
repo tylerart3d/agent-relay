@@ -228,6 +228,45 @@ pub struct LoadModelRequest {
 pub struct UnloadModelsRequest {
     #[serde(default)]
     pub force: bool,
+    /// Unload only when this profile is the loaded one (routing version 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Refuse a non-forced unload of a held model. Set by the management API
+    /// for agents; tray and CLI controls leave it unset so humans always win.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub respect_holds: bool,
+}
+
+/// Keep a loaded model resident for a while (routing version 5).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HoldRequest {
+    pub model: String,
+    #[serde(default = "default_hold_seconds")]
+    pub seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HoldRenewRequest {
+    pub hold_id: String,
+    #[serde(default = "default_hold_seconds")]
+    pub seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HoldReleaseRequest {
+    pub hold_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HoldGrant {
+    pub hold_id: String,
+    /// `host/model`, as in `x-agentrelay-model`.
+    pub model: String,
+    pub expires_at_ms: u64,
+}
+
+fn default_hold_seconds() -> u64 {
+    600
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -245,6 +284,9 @@ pub struct FleetUnloadModelsRequest {
     pub host_id: String,
     #[serde(default)]
     pub force: bool,
+    /// Unload only when this profile (without the host prefix) is loaded.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

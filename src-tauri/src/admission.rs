@@ -15,7 +15,17 @@ struct AdmissionState {
     /// The model Auto loaded here; any other load clears it.
     auto_model: Option<String>,
     last_active: Option<Instant>,
+    /// Time-limited holds that keep a loaded model resident (see `add_hold`).
+    holds: HashMap<String, Hold>,
 }
+
+struct Hold {
+    model: String,
+    expires: Instant,
+}
+
+/// Longest a single hold or renewal may last; a crashed holder lapses by itself.
+pub(crate) const MAX_HOLD: Duration = Duration::from_secs(900);
 
 /// How long an Auto-loaded model must go without requests before another
 /// harness's Auto choice may replace it. An agent pausing between steps keeps
@@ -35,6 +45,10 @@ pub struct ReclaimStatus {
     /// `AUTO_SWAP_IDLE`: another harness's Auto choice may replace it.
     #[serde(default)]
     pub auto_idle: bool,
+    /// The loaded model is held: no idle unload, Auto swap or background
+    /// displacement until this time (Unix ms). Human controls still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until_ms: Option<u64>,
 }
 
 pub(crate) struct ReclaimLease {
@@ -60,6 +74,10 @@ impl AdmissionState {
         let now = Instant::now();
         self.entries
             .retain(|_, e| e.expires.is_none_or(|t| t > now));
+        self.holds.retain(|_, h| h.expires > now);
+    }
+    fn held(&self, model: &str) -> bool {
+        self.holds.values().any(|h| h.model == model)
     }
     fn blocks_background(&self) -> bool {
         !self.reclaims.is_empty() || self.entries.values().any(|e| e.interactive)
@@ -285,7 +303,66 @@ impl Admissions {
             reserved: state.blocks_background(),
             models,
             auto_idle: false,
+            held_until_ms: None,
         }
+    }
+
+    /// Hold `model` for `duration` (capped at `MAX_HOLD`). The caller checks
+    /// that the model is loaded. Returns the hold ID and its expiry.
+    pub(crate) fn add_hold(&self, model: &str, duration: Duration) -> (String, Instant) {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let id = uuid::Uuid::new_v4().to_string();
+        let expires = Instant::now() + duration.min(MAX_HOLD);
+        state.holds.insert(
+            id.clone(),
+            Hold {
+                model: model.to_owned(),
+                expires,
+            },
+        );
+        (id, expires)
+    }
+
+    /// Extend a live hold; `None` when it lapsed or was released.
+    pub(crate) fn renew_hold(&self, id: &str, duration: Duration) -> Option<(String, Instant)> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let hold = state.holds.get_mut(id)?;
+        hold.expires = Instant::now() + duration.min(MAX_HOLD);
+        Some((hold.model.clone(), hold.expires))
+    }
+
+    /// End a hold; returns the model it held, `None` when already gone.
+    pub(crate) fn release_hold(&self, id: &str) -> Option<String> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state.holds.remove(id).map(|h| h.model)
+    }
+
+    /// Drop holds on anything but `loaded`: a hold never outlives its model.
+    pub(crate) fn retain_holds_for(&self, loaded: Option<&str>) {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.holds.retain(|_, h| Some(h.model.as_str()) == loaded);
+        state.prune();
+    }
+
+    /// Latest expiry of the holds on `model`.
+    pub(crate) fn held_until(&self, model: &str) -> Option<Instant> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state
+            .holds
+            .values()
+            .filter(|h| h.model == model)
+            .map(|h| h.expires)
+            .max()
+    }
+
+    pub(crate) fn has_holds(&self) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        !state.holds.is_empty()
     }
 
     /// Record who owns the loaded model: `Some` after an Auto cold start,
@@ -316,6 +393,7 @@ impl Admissions {
             return false;
         };
         state.auto_model.as_deref() == Some(loaded)
+            && !state.held(loaded)
             && active_requests == 0
             && state.reclaims.is_empty()
             && !state.entries.values().any(|e| e.model == loaded)
@@ -482,6 +560,34 @@ mod tests {
         drop(active);
         assert!(p.reserve("q", 1, 0).is_ok());
     }
+    #[test]
+    fn holds_block_idle_swaps_lapse_and_follow_the_loaded_model() {
+        let p = Arc::new(Admissions::default());
+        p.set_auto_loaded(Some("q"));
+        std::thread::sleep(AUTO_SWAP_IDLE + Duration::from_millis(20));
+        assert!(p.auto_idle(Some("q"), 0));
+        let (id, expires) = p.add_hold("q", Duration::from_secs(3600));
+        assert!(expires <= Instant::now() + MAX_HOLD, "holds are capped");
+        assert!(!p.auto_idle(Some("q"), 0));
+        assert!(p.held_until("q").is_some() && p.held_until("other").is_none());
+        // Renewal keeps it; release ends it.
+        assert_eq!(p.renew_hold(&id, Duration::from_secs(1)).unwrap().0, "q");
+        assert_eq!(p.release_hold(&id).as_deref(), Some("q"));
+        assert!(p.release_hold(&id).is_none());
+        assert!(p.auto_idle(Some("q"), 0));
+        // A hold lapses by itself.
+        let (id, _) = p.add_hold("q", Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(p.renew_hold(&id, Duration::from_secs(1)).is_none());
+        assert!(!p.has_holds());
+        // A hold never outlives its model.
+        p.add_hold("q", Duration::from_secs(60));
+        p.retain_holds_for(Some("q"));
+        assert!(p.has_holds());
+        p.retain_holds_for(Some("other"));
+        assert!(!p.has_holds());
+    }
+
     #[test]
     fn capacity_accounts_for_pinned_external_and_parallel_work() {
         let p = Arc::new(Admissions::default());

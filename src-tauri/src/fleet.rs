@@ -18,6 +18,11 @@ use crate::{
 
 pub const PEER_LOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const PEER_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Peer protocol level: 3 slot reservations, 4 background reclaim, 5 holds and
+/// model-guarded unload.
+pub const ROUTING_VERSION: u8 = 5;
+/// Peers below this level ignore holds and the unload model guard.
+pub const HOLD_ROUTING_VERSION: u8 = 5;
 pub const PEER_HARNESS_TIMEOUT: Duration = Duration::from_secs(26 * 60);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -364,6 +369,16 @@ impl FleetService {
             local.reclaim.auto_idle = self
                 .admissions
                 .auto_idle(local.loaded_model_id.as_deref(), local.active_requests);
+            local.reclaim.held_until_ms = local
+                .loaded_model_id
+                .as_deref()
+                .and_then(|id| self.admissions.held_until(id))
+                .map(|until| {
+                    now_ms()
+                        + until
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64
+                });
             // A resident foreground model blocks background work, unless Auto
             // loaded it and it has been idle for the swap grace period.
             local.reclaim.reserved |= !local.reclaim.models.is_empty()
@@ -509,6 +524,41 @@ impl FleetService {
         &self.config.fleet_proxy.listen_address
     }
 
+    /// Forward a hold action (`hold`, `hold-renew`, `hold-release`) to a peer.
+    /// Returns the peer's HTTP status and JSON body (empty object for 204).
+    pub async fn request_peer_hold<T: serde::Serialize + ?Sized>(
+        &self,
+        host_id: &str,
+        action: &str,
+        request: &T,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let endpoint = self.peer_control_endpoint(host_id, action)?;
+        let operation = async {
+            let response = self
+                .control_client
+                .post(endpoint)
+                .json(request)
+                .send()
+                .await
+                .map_err(|error| format!("failed to contact {host_id}: {error}"))?;
+            let status = response.status().as_u16();
+            let body = response.bytes().await.map_err(|e| e.to_string())?;
+            if body.len() > MAX_CONTROL_RESPONSE_BYTES {
+                return Err(format!("{host_id} sent an oversized hold response"));
+            }
+            let value = if body.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(&body)
+                    .map_err(|e| format!("invalid hold response from {host_id}: {e}"))?
+            };
+            Ok((status, value))
+        };
+        tokio::time::timeout(PEER_UNLOAD_TIMEOUT, operation)
+            .await
+            .map_err(|_| format!("timed out waiting for {host_id} to {action}"))?
+    }
+
     pub async fn request_peer_load(
         &self,
         host_id: &str,
@@ -623,7 +673,7 @@ impl FleetService {
         PeerStatusResponse {
             gpu_activity: local.and_then(|h| h.gpu_activity.clone()),
             available: local.is_some_and(|h| h.available),
-            routing_version: 4,
+            routing_version: ROUTING_VERSION,
             reclaim: local.map(|h| h.reclaim.clone()).unwrap_or_default(),
             protocol: Some(crate::discovery::PEER_PROTOCOL.to_owned()),
             host_id: snapshot.local_host_id,
@@ -1068,7 +1118,7 @@ fn initial_host_status(host: &HostConfig, local_host_id: &str) -> HostStatus {
     HostStatus {
         gpu_activity: None,
         available: true,
-        routing_version: 4,
+        routing_version: ROUTING_VERSION,
         reclaim: Default::default(),
         id: host.id.clone(),
         display_name: host.display_name.clone(),
@@ -1466,7 +1516,7 @@ mod tests {
             .block_on(service.send_peer_control(
                 "air-m4",
                 "unload",
-                &UnloadModelsRequest { force: false },
+                &UnloadModelsRequest::default(),
                 Duration::from_millis(25),
             ))
             .expect_err("stalled peer must time out");

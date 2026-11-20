@@ -54,7 +54,15 @@ export interface ModelProfile {
 export type ReasoningEffort = "off" | "on" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface HostStatus {
-  reclaim?: { models: string[]; target: string | null; active_requests: number; reserved: boolean };
+  reclaim?: {
+    models: string[];
+    target: string | null;
+    active_requests: number;
+    reserved: boolean;
+    auto_idle?: boolean;
+    /** The loaded model is held (no idle unload or Auto swap) until this Unix ms time. */
+    held_until_ms?: number;
+  };
   gpu_activity?: { busy: boolean; external_percent: number | null; sampled_at_ms: number } | null;
   available?: boolean;
   routing_version?: number;

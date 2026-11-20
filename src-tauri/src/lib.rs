@@ -1133,7 +1133,13 @@ async fn unload_host(
     }
 
     let outcome = fleet
-        .request_peer_unload(&host_id, &domain::UnloadModelsRequest { force })
+        .request_peer_unload(
+            &host_id,
+            &domain::UnloadModelsRequest {
+                force,
+                ..Default::default()
+            },
+        )
         .await?;
     fleet.refresh().await;
     Ok(outcome)

@@ -346,3 +346,10 @@ background work: the host stops advertising itself as reserved, and a background
 request replaces the model like another harness's Auto choice would. A model
 loaded any other way still blocks until it unloads or the 3-minute starvation
 release frees it.
+Since 2.10.0 (routing version 5) a peer accepts time-limited **holds**
+(`control/hold`, `control/hold-renew`, `control/hold-release`) and a model guard on
+`control/unload`. A held model is excluded from Auto swaps, background
+displacement and the starvation release, and the host refreshes llama-swap's idle
+timer through a file-like `/upstream` path that llama-swap refuses for an unloaded
+model. Human controls end a hold. The fleet API is `/api/v1/holds`; see
+[Auto routing](auto-routing.md#holds-and-model-guarded-unload-2100).

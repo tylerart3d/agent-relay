@@ -18,11 +18,15 @@ import {
   useAppSettings,
 } from "./settings";
 
-function hostSummary(host: HostStatus) {
+export function hostSummary(host: HostStatus) {
   if (host.available === false) return host.active_requests ? `Unavailable · finishing ${host.active_requests}` : "Unavailable for new work";
   if (host.connection === "offline") return "Offline";
   if (host.gpu_activity?.busy && Date.now() - host.gpu_activity.sampled_at_ms <= 90_000) return "GPU busy · Auto uses another machine";
   if (host.reclaim?.target) return `Finishing background work · ${host.reclaim.active_requests} requests remaining`;
+  if (host.loaded_model_id && host.reclaim?.held_until_ms) {
+    const until = new Date(host.reclaim.held_until_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return `${host.loaded_model_id} · held until ${until}`;
+  }
   if (host.reclaim?.reserved) return "Reserved for interactive use";
   if (host.loaded_model_id) {
     const throughput =
