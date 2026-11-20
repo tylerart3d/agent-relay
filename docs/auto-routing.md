@@ -255,7 +255,9 @@ remain unbuffered; no successful finish marker or fake progress is generated.
 
 Recall must retain its backlog, park the lane on these retryable errors, and
 recheck until the foreground unloads. Remove `RECALL_OCR_SWAP_HOSTS=m1-pro`;
-recall should never explicitly unload a foreground model to make room for OCR.
+recall should never explicitly unload another client's foreground model to make
+room for OCR. Since 2.10.0 recall may unload its own text model between phases
+with a model-guarded unload (see "Holds and model-guarded unload" below).
 The current recall lane code needs an additional retry loop: a status refresh
 that finds every host occupied can otherwise end the ingestion run. Relay does
 not alter recall code or automatically replay its requests.
