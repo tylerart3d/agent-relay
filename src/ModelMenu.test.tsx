@@ -163,6 +163,21 @@ describe("ModelMenu controls", () => {
     }
   });
 
+  it("labels launch-menu thinking once and omits the effort description", async () => {
+    render(<ModelMenu />);
+    await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
+    openModelMenu("connector:opencode_cli", 60);
+
+    await screen.findByLabelText("Thinking effort");
+    expect(screen.getAllByText("Thinking")).toHaveLength(1);
+    expect(screen.queryByText(/An effort chosen in/)).toBeNull();
+
+    // Route menus keep their label and description.
+    openModelMenu("connector:opencode", 61);
+    expect(await screen.findByText(/An effort chosen in OpenCode wins/)).toBeTruthy();
+    expect(screen.getAllByText("Thinking")).toHaveLength(1);
+  });
+
   it("routes a Manual harness to a machine's selected model and warns about sharers", async () => {
     const fleet = testFleet();
     fleet.hosts.find((host) => host.id === "workstation")!.selected_model_id = "workstation-3";

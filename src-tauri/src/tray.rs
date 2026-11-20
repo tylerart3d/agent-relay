@@ -47,7 +47,6 @@ const CLOSE_ANIMATION_MS: u64 = 95;
 const MODEL_MENU_WIDTH: f64 = 330.0;
 const MODEL_MENU_MIN_HEIGHT: f64 = 160.0;
 const MODEL_MENU_FALLBACK_MAX_HEIGHT: f64 = 560.0;
-const MODEL_MENU_SCREEN_HEIGHT_FRACTION: f64 = 2.0 / 3.0;
 static MENU_VISIBILITY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TRAY_MENU_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MODEL_MENU_REQUEST: Mutex<Option<ModelMenuRequest>> = Mutex::new(None);
@@ -468,8 +467,9 @@ pub(crate) fn resize_model_menu<R: Runtime>(
     let monitor_work_area = parent
         .monitor_from_point(parent_position.x as f64, parent_position.y as f64)?
         .map(|monitor| *monitor.work_area());
-    let height = model_menu_height(logical_height, scale, monitor_work_area.as_ref());
+    // Menus grow to the usable screen height and only scroll beyond it.
     let positioning_work_area = monitor_work_area.map(|area| inset_submenu_work_area(area, scale));
+    let height = model_menu_height(logical_height, scale, positioning_work_area.as_ref());
     let physical_width = (MODEL_MENU_WIDTH * scale).round() as u32;
     let physical_height = (height * scale).round() as u32;
     let (x, y) = submenu_position(
@@ -495,7 +495,7 @@ fn model_menu_height(
 ) -> f64 {
     let max_height = work_area
         .filter(|_| scale.is_finite() && scale > 0.0)
-        .map(|area| (area.size.height as f64 / scale) * MODEL_MENU_SCREEN_HEIGHT_FRACTION)
+        .map(|area| area.size.height as f64 / scale)
         .unwrap_or(MODEL_MENU_FALLBACK_MAX_HEIGHT)
         .max(MODEL_MENU_MIN_HEIGHT);
     requested_height.clamp(MODEL_MENU_MIN_HEIGHT, max_height)
@@ -772,13 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn submenu_expands_until_two_thirds_of_the_work_area() {
+    fn submenu_expands_until_it_fills_the_work_area() {
         let work_area = PhysicalRect {
             position: PhysicalPosition::new(0, 0),
             size: PhysicalSize::new(1920, 1080),
         };
         assert_eq!(model_menu_height(640.0, 1.0, Some(&work_area)), 640.0);
-        assert_eq!(model_menu_height(900.0, 1.0, Some(&work_area)), 720.0);
+        assert_eq!(model_menu_height(900.0, 1.0, Some(&work_area)), 900.0);
+        assert_eq!(model_menu_height(1200.0, 1.0, Some(&work_area)), 1080.0);
     }
 
     #[test]
@@ -788,6 +789,7 @@ mod tests {
             size: PhysicalSize::new(2560, 2160),
         };
         assert_eq!(model_menu_height(800.0, 1.5, Some(&work_area)), 800.0);
-        assert_eq!(model_menu_height(1200.0, 1.5, Some(&work_area)), 960.0);
+        assert_eq!(model_menu_height(1200.0, 1.5, Some(&work_area)), 1200.0);
+        assert_eq!(model_menu_height(1600.0, 1.5, Some(&work_area)), 1440.0);
     }
 }

@@ -836,7 +836,7 @@ export function ModelMenu() {
         <section className="connector-inference" aria-label={`${clientName} thinking`}>
           {launches && <h3 className="connector-step">Thinking</h3>}
           <label>
-            <span>Thinking</span>
+            {!launches && <span>Thinking</span>}
             <select
               aria-label="Thinking effort"
               disabled={connectorBusy || !autoRouting.loaded}
@@ -855,7 +855,7 @@ export function ModelMenu() {
               ))}
             </select>
           </label>
-          <small>
+          {!launches && <small>
             {!showAuto && selectedProfile
               ? [
                   thinking && effort
@@ -868,7 +868,7 @@ export function ModelMenu() {
                 ].filter(Boolean).join(" · ")
               : "Each model uses its nearest level"}
             . An effort chosen in {clientName} wins.
-          </small>
+          </small>}
         </section>
 
         {connectorProgress && <p className="connector-progress" role="status">{connectorProgress}</p>}

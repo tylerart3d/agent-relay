@@ -1672,10 +1672,12 @@ button {
 .connector-project { display: grid; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #2b3640; }
 .connector-project > div { display: flex; gap: 4px; }
 .connector-step {
-  margin: 4px 2px 0; color: #9aa9b5; font-size: 0.6rem; font-weight: 700;
+  margin: 0 2px; color: #9aa9b5; font-size: 0.6rem; font-weight: 700;
   letter-spacing: 0.05em; text-transform: uppercase;
 }
-.model-menu-list > .connector-step { margin: 6px 8px 4px; }
+.model-menu-list:has(> .connector-step) { padding-top: 6px; }
+.model-menu-list > .connector-step { margin: 0 8px 3px; }
+.connector-inference:has(> .connector-step) { gap: 6px; padding: 8px 12px; }
 .connector-launch { padding: 10px 12px 12px; }
 .connector-launch button {
   width: 100%; min-height: 32px; border: 1px solid #4f9fb1; border-radius: 7px;
