@@ -2442,9 +2442,12 @@ fn copy_request_headers(
 
 fn streamed_response(
     upstream: reqwest::Response,
-    observer: Option<GenerationObserver>,
+    mut observer: Option<GenerationObserver>,
 ) -> Response {
     let status = upstream.status();
+    if let Some(observer) = &mut observer {
+        observer.status = Some(status.as_u16());
+    }
     let headers = upstream.headers().clone();
     let mut upstream_stream = upstream.bytes_stream();
     let stream = async_stream::stream! {
@@ -2491,6 +2494,15 @@ pub(crate) struct GenerationObserver {
     model_id: String,
     client: String,
     recorded: bool,
+    /// Upstream HTTP status, known once response headers arrive.
+    status: Option<u16>,
+    /// The stream carried its protocol's end marker (`data: [DONE]`,
+    /// `message_stop` or `response.completed`). OpenAI SDK clients close the
+    /// connection right after it, before Relay reads the upstream's end of
+    /// body, so a drop after this point is a completed request.
+    stream_completed: bool,
+    /// The last bytes seen, so an end marker split across chunks is found.
+    terminal_tail: Vec<u8>,
     slot: Option<crate::admission::SlotLease>,
     reservation: Option<AutoReservation>,
     client_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -2514,6 +2526,9 @@ impl GenerationObserver {
             model_id: "unknown".into(),
             client: "peer".into(),
             recorded: false,
+            status: None,
+            stream_completed: false,
+            terminal_tail: Vec::new(),
             slot: None,
             reservation: None,
             client_permit: None,
@@ -2542,9 +2557,20 @@ impl GenerationObserver {
         if self.first_output_at.is_none() && contains_generation_output(&self.body) {
             self.first_output_at = Some(Instant::now());
         }
+        if !self.stream_completed {
+            const TAIL: usize = 64;
+            let mut window = std::mem::take(&mut self.terminal_tail);
+            window.extend_from_slice(bytes);
+            self.stream_completed = contains_stream_terminal(&window);
+            self.terminal_tail = window.split_off(window.len().saturating_sub(TAIL));
+        }
     }
 
     fn finish(mut self, status: u16) {
+        self.complete(status);
+    }
+
+    fn complete(&mut self, status: u16) {
         let finished = Instant::now();
         let metrics = generation_metrics(&self.body, finished.duration_since(self.started));
         if let Some(tokens_per_second) = metrics.tokens_per_second {
@@ -2594,6 +2620,10 @@ impl GenerationObserver {
 impl Drop for GenerationObserver {
     fn drop(&mut self) {
         if self.recorded || self.telemetry.is_none() {
+            return;
+        }
+        if let (true, Some(status)) = (self.stream_completed, self.status) {
+            self.complete(status);
             return;
         }
         self.record(
@@ -2721,6 +2751,20 @@ fn contains_generation_output(body: &[u8]) -> bool {
             .filter(|data| *data != "[DONE]")
             .and_then(|data| serde_json::from_str::<Value>(data).ok())
             .is_some_and(|value| value_contains_generation_output(&value))
+    })
+}
+
+/// Whether a stream window holds its protocol's end marker: chat and text
+/// completions end with `data: [DONE]`, Anthropic messages with
+/// `message_stop`, and the Responses API with `response.completed`.
+fn contains_stream_terminal(window: &[u8]) -> bool {
+    String::from_utf8_lossy(window).lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix("data:").map(str::trim) == Some("[DONE]")
+            || matches!(
+                line.strip_prefix("event:").map(str::trim),
+                Some("message_stop" | "response.completed")
+            )
     })
 }
 
@@ -4192,5 +4236,152 @@ mod tests {
         let gate = GenerationGate::new();
         gate.begin_drain().expect("begin drain").commit();
         assert!(gate.try_track().is_none());
+    }
+
+    /// Streams `events` from an upstream that never ends its chunked body, reads
+    /// the proxied response until `read_until` appears, drops it the way an
+    /// OpenAI SDK client closes its connection, and returns what telemetry kept.
+    fn telemetry_after_client_closes(
+        name: &str,
+        events: &'static [&'static [u8]],
+        read_until: &'static [u8],
+    ) -> crate::telemetry::TelemetrySummary {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(StdDuration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_eq!(socket.read(&mut byte).unwrap(), 1);
+                request.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            for event in events {
+                write!(socket, "{:x}\r\n", event.len()).unwrap();
+                socket.write_all(event).unwrap();
+                socket.write_all(b"\r\n").unwrap();
+                socket.flush().unwrap();
+            }
+            // Hold the stream open until the proxy lets go of it.
+            let _ = socket.read(&mut byte);
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "agent-relay-proxy-telemetry-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let telemetry =
+            std::sync::Arc::new(crate::telemetry::TelemetryStore::new(&directory).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fleet = std::sync::Arc::new(
+                crate::fleet::FleetService::new(
+                    crate::config::FleetConfig::defaults("test"),
+                    "config".into(),
+                )
+                .unwrap(),
+            );
+            let observer = GenerationObserver::try_new_tracked(
+                fleet,
+                telemetry.clone(),
+                "test".into(),
+                "qwen".into(),
+                "mausbot".into(),
+            )
+            .unwrap();
+            let response = forward_buffered(
+                &reqwest::Client::new(),
+                Method::POST,
+                HeaderMap::new(),
+                endpoint,
+                vec![],
+                Some(observer),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            let mut received = Vec::new();
+            while !received
+                .windows(read_until.len())
+                .any(|window| window == read_until)
+            {
+                let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                received.extend_from_slice(&chunk);
+            }
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        server.join().unwrap();
+        let summary = telemetry.summary(1).unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        summary
+    }
+
+    #[test]
+    fn stream_closed_by_client_after_done_records_success_and_usage() {
+        let summary = telemetry_after_client_closes(
+            "done",
+            &[
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\n",
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":5}}\n\n",
+                b"data: [DONE]\n\n",
+            ],
+            b"[DONE]",
+        );
+        assert_eq!(summary.request_count, 1);
+        assert_eq!(summary.successful_requests, 1);
+        assert_eq!(summary.failed_requests, 0);
+        assert_eq!(summary.prompt_tokens, 1234);
+        assert_eq!(summary.output_tokens, 5);
+    }
+
+    #[test]
+    fn stream_closed_by_client_before_completion_stays_cancelled() {
+        let summary = telemetry_after_client_closes(
+            "partial",
+            &[b"data: {\"choices\":[{\"delta\":{\"content\":\"rea\"}}]}\n\n"],
+            b"rea",
+        );
+        assert_eq!(summary.request_count, 1);
+        assert_eq!(summary.successful_requests, 0);
+        assert_eq!(summary.failed_requests, 1);
+    }
+
+    #[test]
+    fn stream_terminal_is_found_across_chunk_boundaries() {
+        let fleet = std::sync::Arc::new(
+            crate::fleet::FleetService::new(
+                crate::config::FleetConfig::defaults("test"),
+                "config".into(),
+            )
+            .unwrap(),
+        );
+        let mut observer = GenerationObserver::try_new(fleet, "test".into()).unwrap();
+        observer
+            .observe(b"data: {\"choices\":[{\"delta\":{\"content\":\"[DONE]\"}}]}\n\ndata: [DO");
+        assert!(!observer.stream_completed);
+        observer.observe(b"NE]\n\n");
+        assert!(observer.stream_completed);
+        for terminal in [
+            &b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            b"event: response.completed\ndata: {}\n\n",
+        ] {
+            assert!(contains_stream_terminal(terminal));
+        }
+        assert!(!contains_stream_terminal(b"event: response.failed\n\n"));
     }
 }

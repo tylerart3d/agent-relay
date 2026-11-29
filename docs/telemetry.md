@@ -10,7 +10,11 @@ slowing a model response.
 
 Recorded request fields are completion time, serving host, model profile,
 client route, outcome, duration, time to first token, token totals, and reported
-generation rate. Lifecycle records contain load, unload, stop, and restart
+generation rate. A streamed request is `success` once the stream carries its
+end marker (`data: [DONE]`, `message_stop`, or `response.completed`), even when
+the client closes the connection before Relay reads the upstream's end of body,
+as OpenAI SDK clients do. It is `cancelled` only when the client leaves before
+that marker. Lifecycle records contain load, unload, stop, and restart
 outcomes. Host samples contain reachability, loaded profile, active requests,
 memory, and throughput.
 
