@@ -358,3 +358,8 @@ displacement and the starvation release, and the host refreshes llama-swap's idl
 timer through a file-like `/upstream` path that llama-swap refuses for an unloaded
 model. Human controls end a hold. The fleet API is `/api/v1/holds`; see
 [Auto routing](auto-routing.md#holds-and-model-guarded-unload-2100).
+Routing version 6 adds **lends** (`control/lend`, `control/lend-renew`,
+`control/lend-release`): a host unloads an idle client's model and treats the
+borrowers' models as background until that client, or a human, takes it back. Peers
+also report the last prompt-cache save and restore per profile (`kv_cache`). See
+[Lends](auto-routing.md#lends-routing-version-6).

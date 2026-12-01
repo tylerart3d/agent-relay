@@ -930,6 +930,7 @@ mod tests {
             available: true,
             routing_version: 2,
             reclaim: Default::default(),
+            kv_cache: Default::default(),
             id: id.into(),
             display_name: display_name.into(),
             address: id.into(),

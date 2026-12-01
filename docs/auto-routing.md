@@ -327,3 +327,50 @@ unload for them (`peer_outdated`).
 `GET /api/v1/status` adds `routes`: each Auto client's last routed
 `<host>/<model>`, kept per client in memory until Relay restarts. The host's
 `reclaim.held_until_ms` reports an active hold; the tray shows "held until".
+
+## Lends (routing version 6)
+
+A **lend** is the opposite of a hold: Relay unloads an idle client's model so another
+client may use that machine. The lender always wins it back.
+
+```text
+POST   /api/v1/lends                  {"client": "mausbot",
+                                       "borrowers": ["recall_ocr", "recall_text"],
+                                       "seconds": 600, "hold_id": "<own hold, optional>"}
+POST   /api/v1/lends/{lend_id}/renew  {"seconds": 600}
+DELETE /api/v1/lends/{lend_id}
+```
+
+- A grant is `200 {"lend_id", "host_id", "model", "saved", "expires_at_ms"}`. `saved`
+  says whether the lender's prompt cache can be restored on its next load. A renewal
+  has no `saved`.
+- `200 {"lend_id": null, "reason"}` unloads nothing: `bot_active` (in use, or any
+  request on that host in the last 30 seconds), `nothing_loaded`, `not_needed` (every
+  borrower has an eligible model on another machine now) or `held` (another hold).
+- Errors carry a `code`: `invalid_lend` (400: no borrowers, a borrower without its
+  own model list, or no borrower model on that machine), `host_unavailable`,
+  `host_offline`, `peer_outdated` (409), `lend_not_found` (404), `lend_failed` (502).
+- `client` is resolved to its last routed model. Borrowers' own model lists decide
+  what may load; the lender's models are never lent.
+- A model loaded by hand is also unloaded when the lender is idle, like the
+  3-minute starvation release does.
+- While it lasts, the borrowers' models count as background work on that host and
+  may replace each other once idle (`reclaim.lent_models`, `reclaim.lent_until_ms`).
+- Any other Auto request for that machine, the lender's included, drains the running
+  borrower for up to 90 seconds, then loads its model and ends the lend.
+- A borrower refused while the lender has or is taking the machine usually gets 503
+  `no_eligible_model` without Retry-After, from routing. `host_reclaimed`,
+  `host_occupied` and `models_busy` come from a race at the machine. All are
+  retryable; a 404 on renewal says the lend is over.
+- Tray Unload, Off and any manual load end the lend. A lend or renewal lasts at
+  most 900 seconds. After it lapses, a borrower model still resident stays
+  reclaimable. Ending a lend does not load the lender's model.
+
+## Prompt cache outcomes
+
+A host's `kv_cache` in `GET /api/v1/status` maps a profile to its last `save`
+(`saved`, `kept`, `skipped`, `failed`, `off`) and `restore` (`restored`, `none`,
+`failed`, `off`), each with a time in Unix ms. After a `failed` or `skipped` save an
+older snapshot may still be restored, covering only part of the prompt. The cache
+adapter writes these words to `~/.agentrelay/kv-cache-outcomes`; they hold no
+prompt content.

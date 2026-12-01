@@ -17,6 +17,18 @@ struct AdmissionState {
     last_active: Option<Instant>,
     /// Time-limited holds that keep a loaded model resident (see `add_hold`).
     holds: HashMap<String, Hold>,
+    /// The single active lend (see `start_lend`).
+    lend: Option<Lend>,
+    /// Models a past lend allowed here. They stay reclaimable while resident,
+    /// so a lend that lapses never leaves a model blocking the lender.
+    lent: Vec<String>,
+}
+
+struct Lend {
+    id: String,
+    /// The lender's model, unloaded for this lend.
+    model: String,
+    expires: Instant,
 }
 
 struct Hold {
@@ -35,6 +47,13 @@ pub(crate) const AUTO_SWAP_IDLE: Duration = Duration::from_secs(300);
 #[cfg(test)]
 pub(crate) const AUTO_SWAP_IDLE: Duration = Duration::from_millis(200);
 
+/// A lender's model must be unused this long before a lend: an agent pausing
+/// between tool calls keeps its model.
+#[cfg(not(test))]
+pub(crate) const LEND_QUIET: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(crate) const LEND_QUIET: Duration = Duration::from_millis(200);
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReclaimStatus {
     pub models: Vec<String>,
@@ -49,6 +68,12 @@ pub struct ReclaimStatus {
     /// displacement until this time (Unix ms). Human controls still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
+    /// Models lent this host until `lent_until_ms`. They may replace each other
+    /// when idle, and they yield to interactive work like background models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lent_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lent_until_ms: Option<u64>,
 }
 
 pub(crate) struct ReclaimLease {
@@ -75,6 +100,9 @@ impl AdmissionState {
         self.entries
             .retain(|_, e| e.expires.is_none_or(|t| t > now));
         self.holds.retain(|_, h| h.expires > now);
+        if self.lend.as_ref().is_some_and(|l| l.expires <= now) {
+            self.lend = None;
+        }
     }
     fn held(&self, model: &str) -> bool {
         self.holds.values().any(|h| h.model == model)
@@ -304,6 +332,8 @@ impl Admissions {
             models,
             auto_idle: false,
             held_until_ms: None,
+            lent_models: Vec::new(),
+            lent_until_ms: None,
         }
     }
 
@@ -363,6 +393,105 @@ impl Admissions {
         let mut state = self.0.lock().expect("admissions poisoned");
         state.prune();
         !state.holds.is_empty()
+    }
+
+    /// Start a lend after the lender's `model` was unloaded. The caller holds the
+    /// lifecycle lock. Returns the lend ID and its expiry.
+    pub(crate) fn start_lend(
+        &self,
+        model: &str,
+        borrowers: &[String],
+        duration: Duration,
+    ) -> (String, Instant) {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        let id = uuid::Uuid::new_v4().to_string();
+        let expires = Instant::now() + duration.min(MAX_HOLD);
+        state.lent = borrowers.to_vec();
+        state.lend = Some(Lend {
+            id: id.clone(),
+            model: model.to_owned(),
+            expires,
+        });
+        (id, expires)
+    }
+
+    /// Extend a live lend; `None` when it lapsed or ended.
+    pub(crate) fn renew_lend(&self, id: &str, duration: Duration) -> Option<(String, Instant)> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let lend = state.lend.as_mut().filter(|l| l.id == id)?;
+        lend.expires = Instant::now() + duration.min(MAX_HOLD);
+        Some((lend.model.clone(), lend.expires))
+    }
+
+    /// End one lend; false when it is already gone.
+    pub(crate) fn release_lend(&self, id: &str) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let live = state.lend.as_ref().is_some_and(|l| l.id == id);
+        if live {
+            state.lend = None;
+        }
+        live
+    }
+
+    /// Interactive work or a human control takes the host back.
+    pub(crate) fn end_lend(&self) {
+        self.0.lock().expect("admissions poisoned").lend = None;
+    }
+
+    /// Models treated as background because of a lend: all of them while it
+    /// lasts, and afterwards only the one still `loaded`.
+    pub(crate) fn lent_models(&self, loaded: Option<&str>) -> Vec<String> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let active = state.lend.is_some();
+        state
+            .lent
+            .iter()
+            .filter(|m| active || Some(m.as_str()) == loaded)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn lent_until(&self) -> Option<Instant> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state.lend.as_ref().map(|l| l.expires)
+    }
+
+    /// True when a live lend lets `model` replace the idle borrower `loaded`.
+    pub(crate) fn lent_swap(&self, model: &str, loaded: Option<&str>) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let Some(loaded) = loaded.filter(|id| *id != model) else {
+            return false;
+        };
+        let lent = |id: &str| state.lent.iter().any(|m| m == id);
+        state.lend.is_some()
+            && lent(model)
+            && lent(loaded)
+            && state.reclaims.is_empty()
+            && !state.entries.values().any(|e| e.model == loaded)
+    }
+
+    /// Nothing has run here for `LEND_QUIET`: the lender is between jobs.
+    pub(crate) fn quiet_for_lend(&self) -> bool {
+        self.0
+            .lock()
+            .expect("admissions poisoned")
+            .last_active
+            .is_none_or(|at| at.elapsed() >= LEND_QUIET)
+    }
+
+    /// A hold on `model` other than `own`.
+    pub(crate) fn held_by_other(&self, model: &str, own: Option<&str>) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state
+            .holds
+            .iter()
+            .any(|(id, h)| h.model == model && Some(id.as_str()) != own)
     }
 
     /// Record who owns the loaded model: `Some` after an Auto cold start,

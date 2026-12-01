@@ -331,6 +331,9 @@ impl LlamaSwapSupervisor {
             .map_err(|_| "Availability update lock poisoned")?;
         config::set_available(&self.config_dir, available)?;
         self.fleet.set_local_available(available);
+        if !available {
+            self.admissions.end_lend();
+        }
         Ok(())
     }
 
@@ -502,6 +505,168 @@ impl LlamaSwapSupervisor {
         Ok(true)
     }
 
+    /// No native work on a background model. Unloaded is safe; unsupported or
+    /// unavailable activity is not. Only llama.cpp has a slot probe, so another
+    /// lent runtime counts llama-swap's in-flight requests instead.
+    async fn native_idle(&self, model: &str) -> Result<bool, String> {
+        let unprobed = self
+            .local_host_status()?
+            .models
+            .iter()
+            .any(|m| m.id == model && m.runtime != "llama.cpp");
+        if unprobed
+            && self
+                .admissions
+                .lent_models(Some(model))
+                .iter()
+                .any(|m| m == model)
+        {
+            return Ok(!self.model_inflight(model));
+        }
+        let capacity = self.model_capacity(model).await?;
+        Ok(capacity["busy_slots"].as_u64() == Some(0) || capacity["loaded"] == false)
+    }
+
+    fn model_inflight(&self, model: &str) -> bool {
+        self.inflight
+            .read()
+            .expect("inflight poisoned")
+            .iter()
+            .any(|r| r.model == model)
+    }
+
+    /// Unload the lender's idle `model` and let `borrowers` use this host. Every
+    /// refusal is `<code>: <message>`. Never cancels a request.
+    pub(crate) async fn lend_model(
+        &self,
+        request: &crate::domain::LendRequest,
+    ) -> Result<crate::domain::LendGrant, String> {
+        let _guard = self.lifecycle.lock().await;
+        self.fleet
+            .require_local_available()
+            .map_err(|e| format!("host_unavailable: {e}"))?;
+        self.sync_inventory()
+            .await
+            .map_err(|e| format!("lend_failed: {e}"))?;
+        let host = self.local_host_status()?;
+        let model = request.model.as_str();
+        if host.loaded_model_id.as_deref() != Some(model) {
+            return Err(format!("nothing_loaded: {model} is not loaded"));
+        }
+        let text = |id: &str| {
+            host.models
+                .iter()
+                .any(|m| m.id == id && m.kind == WorkloadKind::Text && !m.is_independent_service())
+        };
+        if !text(model)
+            || request.borrowers.is_empty()
+            || request.borrowers.len() > 16
+            || request.borrowers.iter().any(|id| id == model || !text(id))
+        {
+            return Err("invalid_lend: borrowers must be other text models on this host".into());
+        }
+        if self
+            .admissions
+            .held_by_other(model, request.hold_id.as_deref())
+        {
+            return Err(format!("held: {model} is held by another client"));
+        }
+        let voice = !self
+            .voice_sessions
+            .lock()
+            .expect("voice sessions poisoned")
+            .is_empty();
+        if voice
+            || self.admissions.model_or_reclaim_busy(model)
+            || self.model_inflight(model)
+            || !self.admissions.quiet_for_lend()
+        {
+            return Err(format!("bot_active: {model} is in use or was just used"));
+        }
+        let started = Instant::now();
+        let started_ms = crate::fleet::now_ms();
+        let unloaded = match self.unload_one(model).await {
+            Ok(()) => self.wait_until_gone(model).await,
+            Err(error) => Err(error),
+        };
+        self.telemetry.record_lifecycle(LifecycleTelemetry {
+            occurred_at_ms: now_ms(),
+            host_id: self.fleet.local_host_id().to_owned(),
+            model_id: Some(model.to_owned()),
+            action: "lend".into(),
+            outcome: if unloaded.is_ok() { "applied" } else { "error" }.into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            forced: false,
+        });
+        unloaded.map_err(|e| format!("lend_failed: {e}"))?;
+        self.admissions.retain_holds_for(None);
+        let (lend_id, expires) = self.admissions.start_lend(
+            model,
+            &request.borrowers,
+            Duration::from_secs(request.seconds.max(1)),
+        );
+        // The model is gone; a failed refresh only delays the status.
+        let _ = self.sync_inventory().await;
+        Ok(crate::domain::LendGrant {
+            lend_id,
+            model: model.to_owned(),
+            saved: Some(
+                crate::kv_cache_outcome::read(model)
+                    .is_some_and(|o| o.restorable_since(started_ms)),
+            ),
+            expires_at_ms: instant_to_ms(expires),
+        })
+    }
+
+    pub(crate) fn renew_lend(
+        &self,
+        id: &str,
+        seconds: u64,
+    ) -> Result<crate::domain::LendGrant, String> {
+        self.admissions
+            .renew_lend(id, Duration::from_secs(seconds.max(1)))
+            .map(|(model, expires)| crate::domain::LendGrant {
+                lend_id: id.to_owned(),
+                model,
+                saved: None,
+                expires_at_ms: instant_to_ms(expires),
+            })
+            .ok_or_else(|| "lend_not_found: the lend lapsed, was released, or was ended".into())
+    }
+
+    /// The borrower is done. The lender's model loads on its next request.
+    pub(crate) fn release_lend(&self, id: &str) -> Result<(), String> {
+        if self.admissions.release_lend(id) {
+            Ok(())
+        } else {
+            Err("lend_not_found: the lend lapsed or was already ended".into())
+        }
+    }
+
+    async fn wait_until_gone(&self, model: &str) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let running = self
+                    .control_client
+                    .get(format!("{}/running", self.endpoint))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json::<RunningResponse>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !running.running.iter().any(|r| r["model"] == model) {
+                    return Ok::<_, String>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("{model} did not unload"))?
+    }
+
     async fn cancel_reclaimed_model(&self, model: &str) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         self.fleet.require_local_available()?;
@@ -586,6 +751,13 @@ impl LlamaSwapSupervisor {
         if let Some(endpoint) = self.ready_model_endpoint(model_id, path).await? {
             return Ok((endpoint, guard));
         }
+        // Any other text model that loads here takes the host back from a borrower.
+        let ends_lend = !self.background_models()?.iter().any(|m| m == model_id)
+            && !self
+                .local_host_status()?
+                .models
+                .iter()
+                .any(|m| m.id == model_id && m.is_independent_service());
         if auto {
             self.sync_inventory().await?;
             let host = self.local_host_status()?;
@@ -619,8 +791,13 @@ impl LlamaSwapSupervisor {
             let auto_idle = self
                 .admissions
                 .auto_idle(host.loaded_model_id.as_deref(), self.active_count());
+            // Two borrowers of one lend take turns once the resident is idle.
+            let lent_swap = self
+                .admissions
+                .lent_swap(model_id, host.loaded_model_id.as_deref());
             let replaceable = |id: &str| {
                 cpu_embedding(id)
+                    || (lent_swap && host.loaded_model_id.as_deref() == Some(id))
                     || (may_reclaim && background.iter().any(|m| m == id))
                     || (auto_idle && host.loaded_model_id.as_deref() == Some(id))
             };
@@ -634,7 +811,7 @@ impl LlamaSwapSupervisor {
                 {
                     if may_reclaim
                         && (self.admissions.background_count(&background) != 0
-                            || self.model_capacity(id).await?["busy_slots"].as_u64() != Some(0))
+                            || !self.native_idle(id).await?)
                     {
                         return Err("capacity_busy: background requests are still finishing".into());
                     }
@@ -657,7 +834,13 @@ impl LlamaSwapSupervisor {
                 .filter(|r| cpu_embedding(&r.model))
                 .count() as u32;
             if occupied || host.active_requests.saturating_sub(background_requests) != 0 {
-                return Err("Auto cold start declined: this machine is no longer idle".into());
+                // Retryable: the other borrower's request is just ending.
+                return Err(if lent_swap {
+                    "capacity_busy: the lent machine is still finishing a request"
+                } else {
+                    "Auto cold start declined: this machine is no longer idle"
+                }
+                .into());
             }
         }
         // Run the cold start in its own task that owns the lifecycle lock. If the
@@ -672,6 +855,9 @@ impl LlamaSwapSupervisor {
             let outcome = this.load_model_inner(&model, false, None, false).await?;
             if outcome.state == ControlState::Conflict {
                 return Err(outcome.message);
+            }
+            if ends_lend {
+                this.admissions.end_lend();
             }
             if auto {
                 this.admissions.set_auto_loaded(Some(&model));
@@ -744,10 +930,7 @@ impl LlamaSwapSupervisor {
                             "Background reclaim policy changed; prompt not submitted".into()
                         );
                     }
-                    let capacity = self.model_capacity(displaced).await?;
-                    // unloaded is safe; unsupported/unavailable activity is not.
-                    let idle =
-                        capacity["busy_slots"].as_u64() == Some(0) || capacity["loaded"] == false;
+                    let idle = self.native_idle(displaced).await?;
                     if self.admissions.background_count(&background) == 0 && idle {
                         return Ok::<_, String>(());
                     }
@@ -823,6 +1006,7 @@ impl LlamaSwapSupervisor {
         });
         if loaded {
             self.admissions.set_auto_loaded(None);
+            self.admissions.end_lend();
         }
     }
 
@@ -1281,6 +1465,11 @@ impl LlamaSwapSupervisor {
             .is_ok_and(|o| o.state == ControlState::Applied)
         {
             self.admissions.retain_holds_for(None);
+            // Unloading by hand takes the host back. The borrower unloading its
+            // own model through the agent API keeps its lend.
+            if !request.respect_holds {
+                self.admissions.end_lend();
+            }
         }
         self.record_lifecycle("unload", model_id.as_deref(), force, started, &result);
         result
@@ -3346,6 +3535,216 @@ mod tests {
         assert!(*cancelled.borrow());
         assert_eq!(*events.lock().unwrap(), vec!["unload-ocr", "load-chat"]);
         assert!(supervisor.admissions.claim(&ticket, "chat").is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lend_frees_an_idle_host_and_yields_to_the_lender() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            extract::Path as Segment,
+            routing::{get, post},
+            Json, Router,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let loaded = Arc::new(Mutex::new("bot".to_owned()));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/v1/models", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                let state=|id: &str| if current==id {"loaded"} else {"unloaded"};
+                Json(serde_json::json!({"data":[
+                    {"id":"bot","status":{"value":state("bot")},"meta":{"llamaswap":{"runtime":"strata"}}},
+                    {"id":"text","status":{"value":state("text")},"meta":{"llamaswap":{"runtime":"strata"}}},
+                    {"id":"ocr","status":{"value":state("ocr")},"meta":{"llamaswap":{"runtime":"llama.cpp","priority":"background"}}}
+                ]}))
+            }}}))
+            .route("/running", get({let loaded=loaded.clone(); move || {let loaded=loaded.clone(); async move {
+                let current=loaded.lock().unwrap().clone();
+                let running: Vec<Value> = if current.is_empty() { vec![] } else {
+                    vec![serde_json::json!({"model":current,"state":"ready","proxy":format!("http://{address}")})]
+                };
+                Json(serde_json::json!({"running":running}))
+            }}}))
+            .route("/slots", get(|| async { Json(serde_json::json!([{"id":0,"n_ctx":4096,"is_processing":false}])) }))
+            .route("/api/models/unload", post({let loaded=loaded.clone(); let events=events.clone(); move || {
+                let loaded=loaded.clone(); let events=events.clone(); async move {
+                    events.lock().unwrap().push("unload-all".into()); *loaded.lock().unwrap()=String::new(); "ok"
+                }
+            }}))
+            .route("/api/models/unload/{model}", post({let loaded=loaded.clone(); let events=events.clone(); move |Segment(model):Segment<String>| {
+                let loaded=loaded.clone(); let events=events.clone(); async move {
+                    events.lock().unwrap().push(format!("unload-{model}")); *loaded.lock().unwrap()=String::new(); "ok"
+                }
+            }}))
+            .route("/upstream/{model}/v1/models", get({let loaded=loaded.clone(); let events=events.clone(); move |Segment(model):Segment<String>| {
+                let loaded=loaded.clone(); let events=events.clone(); async move {
+                    events.lock().unwrap().push(format!("load-{model}")); *loaded.lock().unwrap()=model; "ok"
+                }
+            }}));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = std::env::temp_dir().join(format!("relay-lend-{}", uuid::Uuid::new_v4()));
+        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
+        config.llama_swap.listen_address = address.to_string();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(
+                &config.llama_swap,
+                &directory,
+                fleet.clone(),
+                Arc::new(TelemetryStore::new(&directory).unwrap()),
+            )
+            .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        let reclaim = || fleet.local_peer_status().reclaim;
+        let request = |hold_id: Option<String>| crate::domain::LendRequest {
+            model: "bot".into(),
+            borrowers: vec!["ocr".into(), "text".into()],
+            seconds: 600,
+            hold_id,
+        };
+        let quiet = crate::admission::LEND_QUIET + Duration::from_millis(50);
+
+        // A running request, and a pause shorter than LEND_QUIET, keep the model.
+        let reply = supervisor.track_inference("bot").unwrap();
+        tokio::time::sleep(quiet).await;
+        let refused = |r: Result<crate::domain::LendGrant, String>| r.unwrap_err();
+        assert!(refused(supervisor.lend_model(&request(None)).await).starts_with("bot_active"));
+        drop(reply);
+        supervisor.admissions.mark_active();
+        assert!(refused(supervisor.lend_model(&request(None)).await).starts_with("bot_active"));
+        tokio::time::sleep(quiet).await;
+
+        // Another client's hold blocks; the borrower's own hold is replaced.
+        let (other, _) = supervisor
+            .admissions
+            .add_hold("bot", Duration::from_secs(60));
+        assert!(refused(supervisor.lend_model(&request(None)).await).starts_with("held"));
+        // An Off machine is never lent, and a lend names only other text models.
+        supervisor.set_available(false).await.unwrap();
+        assert!(
+            refused(supervisor.lend_model(&request(Some(other.clone()))).await)
+                .starts_with("host_unavailable")
+        );
+        supervisor.set_available(true).await.unwrap();
+        let mut invalid = request(Some(other.clone()));
+        invalid.borrowers = vec!["bot".into()];
+        assert!(refused(supervisor.lend_model(&invalid).await).starts_with("invalid_lend"));
+        assert!(events.lock().unwrap().is_empty(), "refusals unload nothing");
+        let grant = supervisor
+            .lend_model(&request(Some(other.clone())))
+            .await
+            .unwrap();
+        assert_eq!(grant.model, "bot");
+        assert_eq!(grant.saved, Some(false), "no adapter reported a save");
+        assert!(supervisor
+            .admissions
+            .renew_hold(&other, Duration::from_secs(1))
+            .is_none());
+        assert_eq!(*events.lock().unwrap(), vec!["unload-bot"]);
+        assert_eq!(reclaim().lent_models, ["ocr", "text"]);
+        assert!(reclaim().lent_until_ms.is_some() && !reclaim().reserved);
+        assert!(refused(supervisor.lend_model(&request(None)).await).starts_with("nothing_loaded"));
+
+        // Borrowers take turns, but never replace each other mid-request.
+        supervisor
+            .prepare_auto("ocr", "v1/chat/completions")
+            .await
+            .unwrap();
+        let page = supervisor.track_inference("ocr").unwrap();
+        assert!(supervisor.reserve_auto("text").await.is_err());
+        assert_eq!(*loaded.lock().unwrap(), "ocr");
+        drop(page);
+        // llama-swap's request list can trail Relay's: that is retryable.
+        supervisor
+            .inflight
+            .write()
+            .unwrap()
+            .push(serde_json::from_value(serde_json::json!({"id":"page","model":"ocr"})).unwrap());
+        let busy = supervisor.reserve_auto("text").await.unwrap_err();
+        assert!(busy.starts_with("capacity_busy"), "{busy}");
+        supervisor.inflight.write().unwrap().clear();
+        let ticket = supervisor.reserve_auto("text").await.unwrap();
+        assert_eq!(*loaded.lock().unwrap(), "text");
+        let extraction = supervisor.admissions.claim(&ticket, "text").unwrap();
+
+        // The lender wins: it waits for the running borrower, then takes the host.
+        let task = tokio::spawn({
+            let s = supervisor.clone();
+            async move { s.reserve_auto("bot").await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reclaim().target.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(supervisor.track_inference("text").is_err());
+        assert_eq!(*loaded.lock().unwrap(), "text");
+        drop(extraction);
+        let ticket = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(*loaded.lock().unwrap(), "bot");
+        assert!(supervisor.renew_lend(&grant.lend_id, 60).is_err());
+        assert!(reclaim().lent_models.is_empty() && reclaim().lent_until_ms.is_none());
+        drop(supervisor.admissions.claim(&ticket, "bot").unwrap());
+        assert!(supervisor
+            .check_background_residency("ocr")
+            .await
+            .unwrap_err()
+            .starts_with("host_occupied"));
+
+        // A lapsed lend leaves its resident model reclaimable by the lender.
+        tokio::time::sleep(quiet).await;
+        let mut short = request(None);
+        short.seconds = 1;
+        let grant = supervisor.lend_model(&short).await.unwrap();
+        supervisor
+            .prepare_auto("text", "v1/chat/completions")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(supervisor.renew_lend(&grant.lend_id, 60).is_err());
+        assert_eq!(reclaim().lent_models, ["text"]);
+        assert!(reclaim().lent_until_ms.is_none());
+        let ticket = supervisor.reserve_auto("bot").await.unwrap();
+        assert_eq!(*loaded.lock().unwrap(), "bot");
+        drop(supervisor.admissions.claim(&ticket, "bot").unwrap());
+
+        // Human controls end a lend: Unload and Off.
+        for off in [false, true] {
+            tokio::time::sleep(quiet).await;
+            let grant = supervisor.lend_model(&request(None)).await.unwrap();
+            supervisor
+                .prepare_auto("ocr", "v1/chat/completions")
+                .await
+                .unwrap();
+            if off {
+                supervisor.set_available(false).await.unwrap();
+                supervisor.set_available(true).await.unwrap();
+            } else {
+                supervisor.unload_models(false).await.unwrap();
+            }
+            assert!(supervisor.release_lend(&grant.lend_id).is_err());
+            *loaded.lock().unwrap() = "bot".into();
+            supervisor.sync_inventory().await.unwrap();
+        }
+        // The borrower can return the host itself.
+        tokio::time::sleep(quiet).await;
+        let grant = supervisor.lend_model(&request(None)).await.unwrap();
+        supervisor.release_lend(&grant.lend_id).unwrap();
+        assert!(reclaim().lent_until_ms.is_none());
         server.abort();
     }
 

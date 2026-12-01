@@ -491,15 +491,23 @@ fn candidate_rank(
     // under its lifecycle lock before replacing it. A user-loaded model never is.
     let auto_swappable =
         host.routing_version >= 4 && host.reclaim.auto_idle && host.active_requests == 0 && !loaded;
+    // Borrowers of one lend take turns on the lent machine. This status may still
+    // count a borrower's finished request; the host decides under its own lock.
+    let lent = |id: &str| host.reclaim.lent_models.iter().any(|m| m == id);
+    let lent_swap = host.reclaim.lent_until_ms.is_some()
+        && !loaded
+        && lent(model_id)
+        && host.loaded_model_id.as_deref().is_some_and(lent);
     if !loaded
         && !background_only
         && !reclaimable
         && !auto_swappable
+        && !lent_swap
         && (host.loaded_model_id.is_some() || host.active_requests != 0)
     {
         return Err("machine occupied; Auto will not replace its model".into());
     }
-    let tier = if reclaimable || auto_swappable {
+    let tier = if reclaimable || auto_swappable || lent_swap {
         2 // Background reclamation competes with cold starts after free loaded slots.
     } else if loaded && host.active_requests >= model.parallel_slots.unwrap_or(1).max(1) {
         3 // Busy resident work must not outrank an idle cold-start candidate.
@@ -511,6 +519,67 @@ fn candidate_rank(
         2
     };
     Ok(tier)
+}
+
+/// The `borrowers`' approved models on `host_id`, or why a lend is refused.
+/// Refused as `not_needed` when every borrower has an eligible model elsewhere.
+pub fn lend_borrowers(
+    config: &RoutingConfig,
+    snapshot: &FleetSnapshot,
+    host_id: &str,
+    lender: &str,
+    borrowers: &[String],
+) -> Result<Vec<String>, String> {
+    if borrowers.is_empty() || borrowers.iter().any(|b| b == lender) {
+        return Err("invalid_lend: name the borrowing clients".into());
+    }
+    let lender_policy = config.policy(lender);
+    let lender_models = lender_policy.models.as_ref().unwrap_or(&config.models);
+    let mut lent: Vec<String> = Vec::new();
+    let mut needed = false;
+    for client in borrowers {
+        // An explicit list is required: the shared list would lend every model.
+        let policy = config.policy(client);
+        let Some(models) = policy.models.filter(|m| !m.is_empty()) else {
+            return Err("invalid_lend: a borrowing client has no model list".into());
+        };
+        let needs = Requirements {
+            capability: ProfileCapability::Chat,
+            vision: false,
+            tools: false,
+            context: 0,
+        };
+        needed |= !models.iter().any(|entry| {
+            entry
+                .model
+                .split_once('/')
+                .is_some_and(|(h, _)| h != host_id)
+                && candidate_rank(entry, snapshot, &needs, None).is_ok()
+        });
+        for entry in &models {
+            let Some((host, model)) = entry.model.split_once('/') else {
+                continue;
+            };
+            let known = snapshot
+                .hosts
+                .iter()
+                .any(|h| h.id == host && h.models.iter().any(|m| m.id == model));
+            if host == host_id
+                && known
+                && !lent.iter().any(|m| m == model)
+                && !lender_models.iter().any(|m| m.model == entry.model)
+            {
+                lent.push(model.to_owned());
+            }
+        }
+    }
+    if !needed {
+        return Err("not_needed: another machine can serve the borrowers".into());
+    }
+    if lent.is_empty() {
+        return Err("invalid_lend: the borrowers have no models on this machine".into());
+    }
+    Ok(lent)
 }
 
 /// Manual mode follows the machine, not a saved model. The harness's saved
@@ -766,6 +835,78 @@ mod tests {
         .unwrap();
         assert_eq!(selected.0, "ready");
         assert_eq!(*attempts.lock().unwrap(), ["offline", "ready"]);
+    }
+
+    #[test]
+    fn a_lend_is_refused_while_another_machine_can_serve_every_borrower() {
+        let (mut config, mut snapshot, needs) = fixture();
+        let approve = |ids: &[&str]| ClientPolicy {
+            mode: RouteMode::Auto,
+            models: Some(
+                ids.iter()
+                    .map(|id| ApprovedModel {
+                        model: (*id).into(),
+                        tools: false,
+                    })
+                    .collect(),
+            ),
+            ..ClientPolicy::default()
+        };
+        for (client, ids) in [
+            ("bot", ["desktop/qwen", "laptop/qwen"]),
+            ("ocr", ["desktop/ocr", "laptop/ocr"]),
+            ("text", ["desktop/text", "laptop/qwen"]),
+        ] {
+            config.clients.insert(client.into(), approve(&ids));
+        }
+        for host in &mut snapshot.hosts {
+            for id in ["ocr", "text"] {
+                let mut model = host.models[0].clone();
+                model.id = id.into();
+                host.models.push(model);
+            }
+            host.routing_version = 6;
+            host.loaded_model_id = None;
+        }
+        snapshot.hosts[0].loaded_model_id = Some("qwen".into());
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let both = names(&["ocr", "text"]);
+        let ask = |config: &RoutingConfig, snapshot: &FleetSnapshot, who: &[String]| {
+            lend_borrowers(config, snapshot, "desktop", "bot", who)
+        };
+        assert!(ask(&config, &snapshot, &both)
+            .unwrap_err()
+            .starts_with("not_needed"));
+        // The other machine is switched off: only this one can serve them.
+        snapshot.hosts[1].available = false;
+        assert_eq!(ask(&config, &snapshot, &both).unwrap(), ["ocr", "text"]);
+        // Never the lender's own model, the shared list, or the lender itself.
+        config
+            .clients
+            .insert("text".into(), approve(&["desktop/qwen"]));
+        assert_eq!(ask(&config, &snapshot, &both).unwrap(), ["ocr"]);
+        for who in [names(&[]), names(&["bot"]), names(&["unlisted"])] {
+            assert!(ask(&config, &snapshot, &who)
+                .unwrap_err()
+                .starts_with("invalid_lend"));
+        }
+
+        // On a lent machine, idle borrowers may replace each other and nothing else.
+        let host = &mut snapshot.hosts[0];
+        host.loaded_model_id = Some("ocr".into());
+        host.reclaim.lent_models = names(&["ocr", "text"]);
+        host.reclaim.models = names(&["ocr", "text"]);
+        host.reclaim.lent_until_ms = Some(1);
+        let entry = ApprovedModel {
+            model: "desktop/text".into(),
+            tools: true,
+        };
+        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_ok());
+        // A stale request count must not refuse it; the host re-checks.
+        snapshot.hosts[0].active_requests = 1;
+        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_ok());
+        snapshot.hosts[0].reclaim.lent_until_ms = None;
+        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_err());
     }
 
     fn fixture() -> (RoutingConfig, FleetSnapshot, Requirements) {

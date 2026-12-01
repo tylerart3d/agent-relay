@@ -298,6 +298,7 @@ mod tests {
             available: true,
             routing_version: 2,
             reclaim: Default::default(),
+            kv_cache: Default::default(),
             id: "workstation".into(),
             display_name: "WORKSTATION".into(),
             address: "127.0.0.1".into(),

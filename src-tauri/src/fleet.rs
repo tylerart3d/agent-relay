@@ -20,9 +20,11 @@ pub const PEER_LOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const PEER_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Peer protocol level: 3 slot reservations, 4 background reclaim, 5 holds and
 /// model-guarded unload.
-pub const ROUTING_VERSION: u8 = 5;
+pub const ROUTING_VERSION: u8 = 6;
 /// Peers below this level ignore holds and the unload model guard.
 pub const HOLD_ROUTING_VERSION: u8 = 5;
+/// First protocol level that understands lends.
+pub const LEND_ROUTING_VERSION: u8 = 6;
 pub const PEER_HARNESS_TIMEOUT: Duration = Duration::from_secs(26 * 60);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -363,12 +365,24 @@ impl FleetService {
                     })
                     .map(|m| m.id.clone()),
             );
+            let lent = self
+                .admissions
+                .lent_models(local.loaded_model_id.as_deref());
+            models.extend(lent.iter().cloned());
             models.sort();
             models.dedup();
+            local.kv_cache = crate::kv_cache_outcome::read_all(&local.models);
             local.reclaim = self.admissions.snapshot(models);
             local.reclaim.auto_idle = self
                 .admissions
                 .auto_idle(local.loaded_model_id.as_deref(), local.active_requests);
+            local.reclaim.lent_models = lent;
+            local.reclaim.lent_until_ms = self.admissions.lent_until().map(|until| {
+                now_ms()
+                    + until
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64
+            });
             local.reclaim.held_until_ms = local
                 .loaded_model_id
                 .as_deref()
@@ -675,6 +689,7 @@ impl FleetService {
             available: local.is_some_and(|h| h.available),
             routing_version: ROUTING_VERSION,
             reclaim: local.map(|h| h.reclaim.clone()).unwrap_or_default(),
+            kv_cache: local.map(|h| h.kv_cache.clone()).unwrap_or_default(),
             protocol: Some(crate::discovery::PEER_PROTOCOL.to_owned()),
             host_id: snapshot.local_host_id,
             display_name: local.map(|host| host.display_name.clone()),
@@ -1120,6 +1135,7 @@ fn initial_host_status(host: &HostConfig, local_host_id: &str) -> HostStatus {
         available: true,
         routing_version: ROUTING_VERSION,
         reclaim: Default::default(),
+        kv_cache: Default::default(),
         id: host.id.clone(),
         display_name: host.display_name.clone(),
         address: host.address.clone(),
@@ -1151,6 +1167,7 @@ fn online_status(host: &HostConfig, peer: PeerStatusResponse) -> HostStatus {
         available: peer.available,
         routing_version: peer.routing_version,
         reclaim: peer.reclaim,
+        kv_cache: peer.kv_cache,
         id: host.id.clone(),
         display_name: host.display_name.clone(),
         address: host.address.clone(),

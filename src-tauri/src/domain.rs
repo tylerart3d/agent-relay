@@ -265,6 +265,43 @@ pub struct HoldGrant {
     pub expires_at_ms: u64,
 }
 
+/// Unload an idle lender's model so `borrowers` may use this host for a while
+/// (routing version 6).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LendRequest {
+    pub model: String,
+    /// Profiles on this host the borrower may load.
+    pub borrowers: Vec<String>,
+    #[serde(default = "default_hold_seconds")]
+    pub seconds: u64,
+    /// The borrower's own hold on `model`, replaced by the lend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LendRenewRequest {
+    pub lend_id: String,
+    #[serde(default = "default_hold_seconds")]
+    pub seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LendReleaseRequest {
+    pub lend_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LendGrant {
+    pub lend_id: String,
+    pub model: String,
+    /// Whether the model's prompt cache can be restored on its next load.
+    /// Only the grant itself reports it, not a renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
+    pub expires_at_ms: u64,
+}
+
 fn default_hold_seconds() -> u64 {
     600
 }
@@ -451,6 +488,9 @@ pub struct HostStatus {
     pub routing_version: u8,
     #[serde(default)]
     pub reclaim: crate::admission::ReclaimStatus,
+    /// Last prompt-cache save and restore per profile that reports them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kv_cache: std::collections::BTreeMap<String, crate::kv_cache_outcome::CacheOutcome>,
     pub id: String,
     pub display_name: String,
     pub address: String,
@@ -582,6 +622,9 @@ pub struct PeerStatusResponse {
     pub routing_version: u8,
     #[serde(default)]
     pub reclaim: crate::admission::ReclaimStatus,
+    /// Last prompt-cache save and restore per profile that reports them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kv_cache: std::collections::BTreeMap<String, crate::kv_cache_outcome::CacheOutcome>,
     #[serde(default)]
     pub protocol: Option<String>,
     pub host_id: String,

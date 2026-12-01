@@ -117,6 +117,12 @@ pub async fn serve(
         .route("/api/v1/control/load", post(fleet_load_model))
         .route("/api/v1/control/unload", post(fleet_unload_models))
         .route("/api/v1/holds", post(fleet_hold))
+        .route("/api/v1/lends", post(fleet_lend))
+        .route("/api/v1/lends/{lend_id}/renew", post(fleet_renew_lend))
+        .route(
+            "/api/v1/lends/{lend_id}",
+            axum::routing::delete(fleet_release_lend),
+        )
         .route("/api/v1/holds/{hold_id}/renew", post(fleet_renew_hold))
         .route(
             "/api/v1/holds/{hold_id}",
@@ -890,6 +896,186 @@ async fn fleet_release_hold(
     match peer_hold_call(&state, host_id, "hold-release", &body).await {
         Ok((204, _)) | Ok((200, _)) => StatusCode::NO_CONTENT.into_response(),
         Ok((_, value)) => peer_error(&value),
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+struct FleetLendRequest {
+    /// The Auto client whose last routed model is asked for (e.g. "mausbot").
+    client: String,
+    /// The Auto clients that will use the machine (e.g. "recall_ocr").
+    borrowers: Vec<String>,
+    #[serde(default = "default_fleet_hold_seconds")]
+    seconds: u64,
+    /// A fleet hold ID on the same model, replaced when the lend is granted.
+    #[serde(default)]
+    hold_id: Option<String>,
+}
+
+/// Refusals a borrower waits out or ignores answer 200 with a reason.
+fn lend_refusal(error: &str) -> Response {
+    let (code, message) = error
+        .split_once(':')
+        .map_or(("lend_failed", error), |(c, m)| (c.trim(), m.trim()));
+    match code {
+        "bot_active" | "nothing_loaded" | "not_needed" | "held" => {
+            Json(serde_json::json!({"lend_id": null, "reason": code})).into_response()
+        }
+        "lend_not_found" => hold_error(StatusCode::NOT_FOUND, code, message),
+        "invalid_lend" => hold_error(StatusCode::BAD_REQUEST, code, message),
+        "host_unavailable" | "peer_outdated" | "host_offline" => {
+            hold_error(StatusCode::CONFLICT, code, message)
+        }
+        _ => hold_error(StatusCode::BAD_GATEWAY, "lend_failed", message),
+    }
+}
+
+fn lend_grant(host: &str, grant: crate::domain::LendGrant) -> Response {
+    let mut body = serde_json::json!({
+        "lend_id": format!("{host}~{}", grant.lend_id),
+        "host_id": host,
+        "model": format!("{host}/{}", grant.model),
+        "expires_at_ms": grant.expires_at_ms,
+    });
+    if let Some(saved) = grant.saved {
+        body["saved"] = saved.into();
+    }
+    Json(body).into_response()
+}
+
+/// Forward a lend call to a peer that supports lends.
+async fn peer_lend_call<T: Serialize>(
+    state: &ProxyState,
+    host_id: &str,
+    action: &str,
+    body: &T,
+) -> Result<Value, Response> {
+    let snapshot = state.fleet.snapshot();
+    let Some(host) = snapshot.hosts.iter().find(|h| h.id == host_id) else {
+        return Err(lend_refusal("lend_not_found: unknown host"));
+    };
+    if host.connection == ConnectionState::Offline {
+        return Err(lend_refusal("host_offline: the machine is offline"));
+    }
+    if host.routing_version < crate::fleet::LEND_ROUTING_VERSION {
+        return Err(lend_refusal(
+            "peer_outdated: the machine needs an Agent Relay update for lends",
+        ));
+    }
+    match state.fleet.request_peer_hold(host_id, action, body).await {
+        Ok((200 | 204, value)) => Ok(value),
+        Ok((_, value)) => Err(lend_refusal(
+            value["error"]
+                .as_str()
+                .unwrap_or("lend_failed: peer refused"),
+        )),
+        Err(error) => Err(lend_refusal(&format!("lend_failed: {error}"))),
+    }
+}
+
+fn parse_lend(host: &str, value: Value) -> Response {
+    match serde_json::from_value::<crate::domain::LendGrant>(value) {
+        Ok(grant) => lend_grant(host, grant),
+        Err(error) => lend_refusal(&format!("lend_failed: {error}")),
+    }
+}
+
+async fn fleet_lend(
+    State(state): State<ProxyState>,
+    Json(request): Json<FleetLendRequest>,
+) -> Response {
+    let routes = state.fleet.route_choices();
+    let Some((host_id, model)) = routes
+        .get(&request.client)
+        .and_then(|target| target.split_once('/'))
+    else {
+        return lend_refusal("nothing_loaded: the client has no Auto route");
+    };
+    let Ok(routing) = state.fleet.routing_config() else {
+        return lend_refusal("lend_failed: routing configuration is unavailable");
+    };
+    let snapshot = state.fleet.refresh().await;
+    let borrowers = match crate::routing::lend_borrowers(
+        &routing,
+        &snapshot,
+        host_id,
+        &request.client,
+        &request.borrowers,
+    ) {
+        Ok(models) => models,
+        Err(error) => return lend_refusal(&error),
+    };
+    let body = crate::domain::LendRequest {
+        model: model.to_owned(),
+        borrowers,
+        seconds: request.seconds,
+        hold_id: request
+            .hold_id
+            .as_deref()
+            .and_then(split_hold_id)
+            .filter(|(host, _)| *host == host_id)
+            .map(|(_, id)| id.to_owned()),
+    };
+    let response = if state.fleet.is_local_host(host_id) {
+        match state.llama_swap.lend_model(&body).await {
+            Ok(grant) => lend_grant(host_id, grant),
+            Err(error) => lend_refusal(&error),
+        }
+    } else {
+        match peer_lend_call(&state, host_id, "lend", &body).await {
+            Ok(value) => parse_lend(host_id, value),
+            Err(response) => response,
+        }
+    };
+    // Borrowers route on the new state at once.
+    state.fleet.refresh().await;
+    response
+}
+
+async fn fleet_renew_lend(
+    State(state): State<ProxyState>,
+    Path(lend_id): Path<String>,
+    body: Option<Json<FleetRenewRequest>>,
+) -> Response {
+    let seconds = body.map_or(default_fleet_hold_seconds(), |Json(b)| b.seconds);
+    let Some((host_id, id)) = split_hold_id(&lend_id) else {
+        return lend_refusal("lend_not_found: unknown lend id");
+    };
+    if state.fleet.is_local_host(host_id) {
+        return match state.llama_swap.renew_lend(id, seconds) {
+            Ok(grant) => lend_grant(host_id, grant),
+            Err(error) => lend_refusal(&error),
+        };
+    }
+    let body = crate::domain::LendRenewRequest {
+        lend_id: id.to_owned(),
+        seconds,
+    };
+    match peer_lend_call(&state, host_id, "lend-renew", &body).await {
+        Ok(value) => parse_lend(host_id, value),
+        Err(response) => response,
+    }
+}
+
+async fn fleet_release_lend(
+    State(state): State<ProxyState>,
+    Path(lend_id): Path<String>,
+) -> Response {
+    let Some((host_id, id)) = split_hold_id(&lend_id) else {
+        return lend_refusal("lend_not_found: unknown lend id");
+    };
+    if state.fleet.is_local_host(host_id) {
+        return match state.llama_swap.release_lend(id) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => lend_refusal(&error),
+        };
+    }
+    let body = crate::domain::LendReleaseRequest {
+        lend_id: id.to_owned(),
+    };
+    match peer_lend_call(&state, host_id, "lend-release", &body).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(response) => response,
     }
 }
@@ -3218,6 +3404,45 @@ mod tests {
         assert_eq!(unload_refusal(&host), None);
         host.connection = ConnectionState::Offline;
         assert!(unload_refusal(&host).unwrap().contains("offline"));
+    }
+
+    #[test]
+    fn lend_refusals_to_wait_out_answer_200_with_a_reason() {
+        let read = |response: Response| -> (StatusCode, Value) {
+            let status = response.status();
+            let body = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(axum::body::to_bytes(response.into_body(), 4096))
+                .unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        };
+        for reason in ["bot_active", "nothing_loaded", "not_needed", "held"] {
+            let (status, body) = read(lend_refusal(&format!("{reason}: detail")));
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, serde_json::json!({"lend_id": null, "reason": reason}));
+        }
+        for (error, status) in [
+            ("lend_not_found: gone", StatusCode::NOT_FOUND),
+            ("invalid_lend: bad", StatusCode::BAD_REQUEST),
+            ("host_unavailable: off", StatusCode::CONFLICT),
+            ("something odd", StatusCode::BAD_GATEWAY),
+        ] {
+            assert_eq!(read(lend_refusal(error)).0, status, "{error}");
+        }
+        let (_, body) = read(lend_grant(
+            "m1-pro",
+            crate::domain::LendGrant {
+                lend_id: "abc".into(),
+                model: "qwen".into(),
+                saved: Some(false),
+                expires_at_ms: 5,
+            },
+        ));
+        assert_eq!(
+            body,
+            serde_json::json!({"lend_id": "m1-pro~abc", "host_id": "m1-pro",
+                "model": "m1-pro/qwen", "saved": false, "expires_at_ms": 5})
+        );
     }
 
     #[test]

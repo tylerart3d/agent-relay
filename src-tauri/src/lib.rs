@@ -12,6 +12,7 @@ mod harness_setup;
 mod hermes;
 mod hermes_bridge;
 pub mod kv_cache;
+pub mod kv_cache_outcome;
 pub mod kv_cache_runtime;
 mod llama_swap;
 mod local_harness;
@@ -1406,6 +1407,7 @@ mod orchestration_tests {
                 available: true,
                 routing_version: 2,
                 reclaim: Default::default(),
+                kv_cache: Default::default(),
                 id: "workstation".into(),
                 display_name: "WORKSTATION".into(),
                 address: "workstation".into(),

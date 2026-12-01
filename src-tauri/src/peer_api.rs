@@ -155,6 +155,9 @@ pub async fn serve(
         .route("/api/v1/control/hold", post(hold_model))
         .route("/api/v1/control/hold-renew", post(renew_hold))
         .route("/api/v1/control/hold-release", post(release_hold))
+        .route("/api/v1/control/lend", post(lend_model))
+        .route("/api/v1/control/lend-renew", post(renew_lend))
+        .route("/api/v1/control/lend-release", post(release_lend))
         .route("/api/v1/harnesses", get(harness_statuses))
         .route("/api/v1/harness/configure", post(configure_harness))
         .route("/api/v1/harness/hermes/deliver", post(deliver_hermes))
@@ -605,6 +608,49 @@ async fn release_hold(
 ) -> Response {
     match state.llama_swap.release_hold(&request.hold_id).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::NOT_FOUND, Json(ApiError { error })).into_response(),
+    }
+}
+
+/// Lends answer 200 with a grant, or 404/409 with `{"error": "<code>: <message>"}`.
+fn lend_response(result: Result<crate::domain::LendGrant, String>) -> Response {
+    match result {
+        Ok(grant) => Json(grant).into_response(),
+        Err(error) => {
+            let status = if error.starts_with("lend_not_found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, Json(ApiError { error })).into_response()
+        }
+    }
+}
+
+async fn lend_model(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::LendRequest>,
+) -> Response {
+    lend_response(state.llama_swap.lend_model(&request).await)
+}
+
+async fn renew_lend(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::LendRenewRequest>,
+) -> Response {
+    lend_response(
+        state
+            .llama_swap
+            .renew_lend(&request.lend_id, request.seconds),
+    )
+}
+
+async fn release_lend(
+    State(state): State<PeerServerState>,
+    Json(request): Json<crate::domain::LendReleaseRequest>,
+) -> Response {
+    match state.llama_swap.release_lend(&request.lend_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::NOT_FOUND, Json(ApiError { error })).into_response(),
     }
 }
