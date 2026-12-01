@@ -863,6 +863,7 @@ impl LlamaSwapSupervisor {
                 this.admissions.set_auto_loaded(Some(&model));
             } else {
                 this.admissions.set_auto_loaded(None);
+                this.admissions.forget_lent(&model);
             }
             let endpoint = this
                 .ready_model_endpoint(&model, &path)
@@ -1007,6 +1008,7 @@ impl LlamaSwapSupervisor {
         if loaded {
             self.admissions.set_auto_loaded(None);
             self.admissions.end_lend();
+            self.admissions.forget_lent(model_id);
         }
     }
 
@@ -3721,6 +3723,30 @@ mod tests {
         let ticket = supervisor.reserve_auto("bot").await.unwrap();
         assert_eq!(*loaded.lock().unwrap(), "bot");
         drop(supervisor.admissions.claim(&ticket, "bot").unwrap());
+
+        // With no lend left, a former borrower is an ordinary client: its first
+        // request must load and run, and its model is not reclaimable.
+        assert!(supervisor.admissions.lent_until().is_none());
+        supervisor.unload_models(false).await.unwrap();
+        let ticket = supervisor.reserve_auto("text").await.unwrap();
+        assert_eq!(*loaded.lock().unwrap(), "text");
+        drop(supervisor.admissions.claim(&ticket, "text").unwrap());
+        drop(supervisor.track_inference("text").unwrap());
+        assert!(reclaim().lent_models.is_empty());
+        // So is one a person loads by hand.
+        tokio::time::sleep(quiet).await;
+        supervisor.unload_models(false).await.unwrap();
+        *loaded.lock().unwrap() = "bot".into();
+        supervisor.sync_inventory().await.unwrap();
+        let grant = supervisor.lend_model(&request(None)).await.unwrap();
+        supervisor.release_lend(&grant.lend_id).unwrap();
+        supervisor
+            .load_selected_model("text", false, None)
+            .await
+            .unwrap();
+        assert!(reclaim().lent_models.is_empty());
+        *loaded.lock().unwrap() = "bot".into();
+        supervisor.sync_inventory().await.unwrap();
 
         // Human controls end a lend: Unload and Off.
         for off in [false, true] {

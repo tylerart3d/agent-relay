@@ -20,7 +20,8 @@ struct AdmissionState {
     /// The single active lend (see `start_lend`).
     lend: Option<Lend>,
     /// Models a past lend allowed here. They stay reclaimable while resident,
-    /// so a lend that lapses never leaves a model blocking the lender.
+    /// so a lend that lapses never leaves a model blocking the lender. A model
+    /// reserved or loaded later without a lend leaves this list.
     lent: Vec<String>,
 }
 
@@ -174,6 +175,12 @@ impl Admissions {
         if active.max(observed).saturating_add(pending) >= slots.max(1) {
             return Err("capacity_busy: all model slots are occupied or reserved".into());
         }
+        if !background {
+            // Admitted as ordinary work. Were it to count as lent once loaded, its
+            // own reservation would refuse it.
+            state.lent.retain(|m| m != model);
+        }
+        let entries = &mut state.entries;
         let token = uuid::Uuid::new_v4().to_string();
         // Covers preparation; dropping a cancelled preparation releases immediately.
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
@@ -438,6 +445,15 @@ impl Admissions {
     /// Interactive work or a human control takes the host back.
     pub(crate) fn end_lend(&self) {
         self.0.lock().expect("admissions poisoned").lend = None;
+    }
+
+    /// `model` was loaded without a lend, so it is no longer a borrower's.
+    pub(crate) fn forget_lent(&self, model: &str) {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        if state.lend.is_none() {
+            state.lent.retain(|m| m != model);
+        }
     }
 
     /// Models treated as background because of a lend: all of them while it

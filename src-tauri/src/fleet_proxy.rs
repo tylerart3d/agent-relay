@@ -2573,7 +2573,7 @@ pub(crate) async fn forward_buffered(
         biased;
         _ = wait_reclaimed(&mut cancelled) => {
             if let Some(observer) = observer.take() { observer.fail("host_reclaimed"); }
-            return background_busy("host_reclaimed: OCR request cancelled for interactive work; retry later".into());
+            return background_busy("host_reclaimed: background request cancelled for interactive work; retry later".into());
         }
         response = request.send() => response,
     };

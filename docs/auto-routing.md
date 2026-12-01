@@ -365,6 +365,9 @@ DELETE /api/v1/lends/{lend_id}
 - Tray Unload, Off and any manual load end the lend. A lend or renewal lasts at
   most 900 seconds. After it lapses, a borrower model still resident stays
   reclaimable. Ending a lend does not load the lender's model.
+- Without a lend a borrower is an ordinary client again: a model it or a person loads
+  afterwards is not reclaimable on the lend's account. A request cancelled by the
+  lender's drain gets 503 `host_reclaimed`.
 
 ## Prompt cache outcomes
 
