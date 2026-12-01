@@ -2,8 +2,9 @@
 
 This POSIX adapter currently supports tested, single-slot llama.cpp profiles.
 It uses Python 3.9+ (standard library only) plus Agent Relay's native retention
-helper. It is deployed separately from the tray app. Windows Strata is not yet
-enabled. Read [the retention contract](../docs/persistent-kv-cache.md) first.
+helper. It is deployed separately from the tray app. Windows Strata uses
+`strata_cache.py`; see [Windows Strata](#windows-strata). Read
+[the retention contract](../docs/persistent-kv-cache.md) first.
 
 ## Installation
 
@@ -82,6 +83,35 @@ manual unload. The real-model restart benchmark requires an available accelerato
 catalog. Wrapper events report `ready`, `saved`, `restored` or fallback without
 prompt content. `restore-fresh`, `recover` and `discard:UUID` are lifecycle-owner
 operations: never call them against a populated/live runtime by hand.
+
+## Windows Strata
+
+`strata_cache.py` saves the live Strata conversation on a normal unload and restores
+it on the next load, before accepting requests. Copy it, `llama_cache.py`, and the
+release `kv-cache-probe.exe` into a stable folder. Get the approval hash with
+`python strata_cache.py runtime-hash /path/to/strata.exe`.
+
+```yaml
+    cmd: >-
+      "PYTHON" "strata_cache.py" serve
+      --listen-port ${PORT} --cache-dir "PRIVATE_DIR"
+      --profile qwen --probe "kv-cache-probe.exe" --verified-runtime HASH --
+      "PYTHON" "server.py" --engine strata --config "CONFIG.json"
+      --host 127.0.0.1 --port {upstream_port} --slot-save-path {cache_dir}
+    cmdStop: >-
+      "PYTHON" "strata_cache.py" stop --cache-dir "PRIVATE_DIR" --pid ${PID}
+    unloadTimeout: 10
+```
+
+Use absolute paths. Keep exactly one `--config`, so Relay's context control still
+works. A changed runtime, a damaged snapshot, or a cache in use by another process
+falls back to a cold start. Sessions under 4,096 tokens are not saved
+(`--min-tokens`), so a side prompt does not replace a long conversation. A forced
+kill of the adapter also ends Strata, through a job object.
+
+```text
+KV_CACHE_PROBE=/path/to/kv-cache-probe.exe python runtime-cache/test_strata_cache.py
+```
 
 ## Rollback and limits
 

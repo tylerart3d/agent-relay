@@ -26,6 +26,11 @@ pub struct SavedState {
 /// No prompt/response data crosses this interface. Implementations must have
 /// passed the real process-restart benchmark, not just returned HTTP 200.
 pub trait SlotBackend {
+    /// Strata reports the last prompt's size, not the tokens its slot holds, and
+    /// clears it after a save or restore. Its count proves only that a request ran.
+    fn prompt_count_only(&self) -> bool {
+        false
+    }
     fn state(&self) -> impl std::future::Future<Output = Result<SlotState, String>> + Send;
     fn save(
         &self,
@@ -68,7 +73,14 @@ pub async fn save_idle(
     };
     let pending = store.reserve(identity, now_ms)?;
     let saved = backend.save(&pending.filename()).await?;
-    if saved.tokens != tokens {
+    // A held conversation includes the reply, so it is at least the prompt. Fewer
+    // tokens mean a cancelled or changed slot.
+    let complete = if backend.prompt_count_only() {
+        saved.tokens >= tokens
+    } else {
+        saved.tokens == tokens
+    };
+    if !complete {
         return Err(
             "KV slot changed during save; preserve the pending file until runtime shutdown".into(),
         );
@@ -114,7 +126,12 @@ async fn restore_snapshot(
         return Ok(RestoreOutcome::Miss);
     };
     let state = backend.state().await?;
-    if state.busy || state.tokens.map_or(!fresh_process, |tokens| tokens != 0) {
+    // A zero prompt count cannot show that a Strata slot is empty; only a fresh
+    // process can.
+    if state.busy
+        || state.tokens.map_or(!fresh_process, |tokens| tokens != 0)
+        || (backend.prompt_count_only() && !fresh_process)
+    {
         return Ok(RestoreOutcome::Occupied);
     }
     let restored = backend
@@ -130,9 +147,10 @@ async fn restore_snapshot(
         format!("KV restored slot could not be inspected; restart this runtime before cold inference: {error}")
     })?;
     if restored_state.busy
-        || restored_state
-            .tokens
-            .map_or(!fresh_process, |tokens| tokens != snapshot.tokens)
+        || (!backend.prompt_count_only()
+            && restored_state
+                .tokens
+                .map_or(!fresh_process, |tokens| tokens != snapshot.tokens))
     {
         return Err(
             "KV restored slot could not be verified; restart this runtime before cold inference"
@@ -149,9 +167,17 @@ async fn restore_snapshot(
 pub struct HttpSlotBackend {
     base: reqwest::Url,
     client: reqwest::Client,
+    prompt_count_only: bool,
 }
 
 impl HttpSlotBackend {
+    pub fn strata(endpoint: &str) -> Result<Self, String> {
+        Ok(Self {
+            prompt_count_only: true,
+            ..Self::new(endpoint)?
+        })
+    }
+
     pub fn new(endpoint: &str) -> Result<Self, String> {
         let base = reqwest::Url::parse(endpoint).map_err(|_| "Invalid KV runtime endpoint")?;
         if base.scheme() != "http"
@@ -172,7 +198,11 @@ impl HttpSlotBackend {
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client,
+            prompt_count_only: false,
+        })
     }
 
     async fn json<T: serde::de::DeserializeOwned>(
@@ -214,6 +244,10 @@ impl HttpSlotBackend {
 }
 
 impl SlotBackend for HttpSlotBackend {
+    fn prompt_count_only(&self) -> bool {
+        self.prompt_count_only
+    }
+
     async fn state(&self) -> Result<SlotState, String> {
         #[derive(Deserialize)]
         struct Slot {
@@ -273,6 +307,34 @@ mod tests {
     use super::*;
     use std::{fs, path::PathBuf, sync::Mutex};
     use uuid::Uuid;
+
+    /// Strata: the held conversation is larger than the prompt count, which
+    /// drops to zero after a save or restore.
+    struct FakeStrata {
+        root: PathBuf,
+        state: Mutex<SlotState>,
+        held: u64,
+    }
+    impl SlotBackend for FakeStrata {
+        fn prompt_count_only(&self) -> bool {
+            true
+        }
+        async fn state(&self) -> Result<SlotState, String> {
+            Ok(*self.state.lock().unwrap())
+        }
+        async fn save(&self, filename: &str) -> Result<SavedState, String> {
+            fs::write(self.root.join(filename), b"state").unwrap();
+            self.state.lock().unwrap().tokens = Some(0);
+            Ok(SavedState {
+                tokens: self.held,
+                bytes: 5,
+            })
+        }
+        async fn restore(&self, _: &str) -> Result<u64, String> {
+            self.state.lock().unwrap().tokens = Some(0);
+            Ok(self.held)
+        }
+    }
 
     struct Fake {
         root: PathBuf,
@@ -360,6 +422,50 @@ mod tests {
         };
         assert_eq!(restored.id, snapshot.id);
         assert_eq!(store.list().unwrap()[0].last_used_at_ms, 3);
+    }
+
+    #[tokio::test]
+    async fn strata_prompt_counts_round_trip_only_into_a_fresh_process() {
+        let fixture = Fixture::new();
+        let mut store = CacheStore::open(&fixture.root).unwrap();
+        let strata = |prompt, held| FakeStrata {
+            root: fixture.root.clone(),
+            state: Mutex::new(SlotState {
+                busy: false,
+                tokens: Some(prompt),
+            }),
+            held,
+        };
+        let SaveOutcome::Saved(snapshot) =
+            save_idle(&mut store, &strata(101_211, 101_213), &identity(), 1)
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(snapshot.tokens, 101_213);
+        // A cancelled read holds fewer tokens than its prompt.
+        assert!(save_idle(&mut store, &strata(500, 300), &identity(), 2)
+            .await
+            .is_err());
+        store.recover_after_runtimes_stopped().unwrap();
+        // Zero does not prove an idle Strata slot is empty.
+        assert_eq!(
+            restore_empty(&mut store, &strata(0, 101_213), &identity(), 3)
+                .await
+                .unwrap(),
+            RestoreOutcome::Occupied
+        );
+        assert!(matches!(
+            restore_fresh(&mut store, &strata(0, 101_213), &identity(), 4)
+                .await
+                .unwrap(),
+            RestoreOutcome::Restored(_)
+        ));
+        assert!(restore_fresh(&mut store, &strata(0, 99), &identity(), 5)
+            .await
+            .unwrap_err()
+            .contains("mismatch"));
     }
 
     #[tokio::test]

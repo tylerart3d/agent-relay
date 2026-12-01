@@ -14,7 +14,8 @@ use std::{
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() != 5
+    let strata = args.len() == 6 && args[5] == "strata";
+    if !(args.len() == 5 || strata)
         || !([
             "save",
             "restore",
@@ -26,7 +27,7 @@ async fn main() -> Result<(), String> {
         .contains(&args[0].as_str())
             || args[0].starts_with("discard:"))
     {
-        return Err("Usage: kv-cache-probe <save|restore|restore-fresh|list|prune|recover|discard:UUID> ROOT ENDPOINT PROFILE COMPATIBILITY_DIGEST".into());
+        return Err("Usage: kv-cache-probe <save|restore|restore-fresh|list|prune|recover|discard:UUID> ROOT ENDPOINT PROFILE COMPATIBILITY_DIGEST [strata]".into());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -37,7 +38,11 @@ async fn main() -> Result<(), String> {
         profile: args[3].clone(),
         compatibility: args[4].clone(),
     };
-    let backend = HttpSlotBackend::new(&args[2])?;
+    let backend = if strata {
+        HttpSlotBackend::strata(&args[2])?
+    } else {
+        HttpSlotBackend::new(&args[2])?
+    };
     let result = match args[0].as_str() {
         "save" => match kv_cache_runtime::save_idle(&mut store, &backend, &identity, now).await? {
             SaveOutcome::Saved(snapshot) => json!({"state":"saved","snapshot":snapshot}),

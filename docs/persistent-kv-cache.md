@@ -1,10 +1,10 @@
 # Persistent Qwen context cache
 
-Status: **opt-in macOS runtime adapter**. The cache core is shared Rust code;
+Status: **opt-in macOS and Windows runtime adapters**. The cache core is shared Rust code;
 `runtime-cache/llama_cache.py` integrates a capability-tested llama.cpp profile
 with llama-swap. It is installed separately from the tray app, so enabling it
 does not require a new app installer or changes to harness routes. Windows
-Strata activation remains gated on its deferred GPU benchmark.
+Strata uses `runtime-cache/strata_cache.py`; its benchmark is recorded below.
 
 ## Retention contract
 
@@ -78,8 +78,8 @@ always refused. Real prefix reuse is separately required by the benchmark.
 
 See [adapter installation and rollback](../runtime-cache/README.md). Keep the
 wrapper configuration in the host's source model manifest/generator. Do not rely
-on a one-off edit of generated YAML. Cache UI controls and Windows lifecycle
-integration are still future work.
+on a one-off edit of generated YAML. Cache UI controls
+are still future work.
 
 The cache cannot remove the first-ever prefill, accelerate an unrelated prompt,
 or eliminate model-weight loading. Memory is released after serialization and
@@ -123,9 +123,7 @@ No GPU test is run automatically as part of ordinary unit tests.
 - M1 macOS: the same cache tests and real llama-swap lifecycle regression cover
   save-on-TTL, request duration exceeding TTL, cancellation, corrupt-cache cold
   fallback and missing fresh-slot metadata.
-- Live Strata restart benchmark: **not passed yet**. Initial startup failed for
-  lack of free VRAM while other GPU applications were running; further GPU
-  testing is explicitly deferred until the user releases the accelerator.
+- Live Strata restart benchmark: passed on WORKSTATION (see below).
 - M1 Qwen, 128K context, synthetic 2,728-token prompt: cold request **34.910 s**,
   resident warm request **0.416 s**, request after native restart/restore
   **0.926 s**, reusing **2,712 tokens**. These timings exclude model-weight loading.
@@ -148,7 +146,7 @@ The M1's dedicated single-slot 128K OpenBot vision profile now uses the tested
 cache wrapper. The source manifest carries its cache settings and 1,024-token
 checkpoint spacing. Other profiles, client routes, and the production
 **1,800-second idle timeout** are preserved. Retention remains three snapshots
-per host and ten unused days; WORKSTATION Strata is still not enabled.
+per host and ten unused days; WORKSTATION Strata was not enabled at that time.
 
 - Text-only input on this vision-capable profile: 11,173 prompt tokens took
   **80.631 s** cold, **0.320 s** resident warm, and **0.356 s** after a native
@@ -166,6 +164,29 @@ per host and ten unused days; WORKSTATION Strata is still not enabled.
   tokens**, and completed in **24.569 s**, including startup. Each request had
   answer content, `finish_reason: stop`, and the final SSE completion marker.
   The production 1,800-second timeout was restored after the test.
+
+### Windows Strata - 2026-11-30
+
+Strata 0.2.15, Qwen3.8 Flash Next IQ3_S, 256K context, RTX 4080, about 101,200
+tokens of public text. `/slots` reports only the last prompt's tokens and clears
+them after a save or restore, so the core uses `HttpSlotBackend::strata`: a save
+must hold at least the prompt, and only a fresh process may restore.
+
+- Save **1.4 s**, 1.7 GB. Restore **0.9-1.4 s**. Model load **29 s**, warm or not.
+- First token after a restore: **0.5 s** for the next turn, **0.6 s** with the last
+  reply rewritten, **0.2 s** for a repeat. Without a restore: **26.8 s**.
+- Strata saves **one checkpoint**, at the end of the last prompt, whatever memory
+  is free. A request that differs inside the last user message, or rewinds to an
+  earlier turn, reuses nothing and reads the whole prompt again.
+- Only the live conversation is saved. Parked conversations are lost on unload.
+- Another context size, a truncated file and a flipped byte are refused.
+- Through Relay: unload with save 1.9-3.4 s, Chandra load and one page 4.1-7.6 s,
+  Chandra unload 0.8 s, next turn 30.8 s including load and restore.
+
+On an M1 Max with 64 GB, the same test (Strata 0.2.23, Q2_0) was limited by memory.
+Saves and restores need 2,560 MiB free beyond the state. Saves were refused with
+218-399 MiB missing, and one restore waited 132 s. Loading took 10-16 s warm, and
+a prompt without a restore took 443 s.
 
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
