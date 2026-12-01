@@ -273,6 +273,11 @@ through this worker route. It requires externally installed AdaFace IR18 weights
 and source. It accepts aligned crops only and never stores image or embedding
 content. See its README for the versioned API and input limits.
 
+The optional `workers/d1` service answers text decision questions (`/v1/systemone`)
+with Liquid AI's d1-2B on Apple Silicon. It is an independent worker in its own
+resource pool, refuses media inputs, and never stores or logs request content. See
+its [README](../workers/d1/README.md).
+
 The loopback `POST /api/v1/manage` endpoint is the typed CLI bridge for harness
 setup/routing, saved generation controls, explicit reload/disconnect, local CLI
 launch, and local service lifecycle. It reuses application validation and conflict
