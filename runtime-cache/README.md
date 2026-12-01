@@ -3,7 +3,7 @@
 This POSIX adapter currently supports tested, single-slot llama.cpp profiles.
 It uses Python 3.9+ (standard library only) plus Agent Relay's native retention
 helper. It is deployed separately from the tray app. Windows Strata uses
-`strata_cache.py`; see [Windows Strata](#windows-strata). Read
+`strata_cache.py`; see [Strata](#strata-windows-and-macos). Read
 [the retention contract](../docs/persistent-kv-cache.md) first.
 
 ## Installation
@@ -84,7 +84,7 @@ catalog. Wrapper events report `ready`, `saved`, `restored` or fallback without
 prompt content. `restore-fresh`, `recover` and `discard:UUID` are lifecycle-owner
 operations: never call them against a populated/live runtime by hand.
 
-## Windows Strata
+## Strata (Windows and macOS)
 
 `strata_cache.py` saves the live Strata conversation on a normal unload and restores
 it on the next load, before accepting requests. Copy it, `llama_cache.py`, and the
@@ -108,6 +108,31 @@ works. A changed runtime, a damaged snapshot, or a cache in use by another proce
 falls back to a cold start. Sessions under 4,096 tokens are not saved
 (`--min-tokens`), so a side prompt does not replace a long conversation. A forced
 kill of the adapter also ends Strata, through a job object.
+
+Add `--model-id ${MODEL_ID}` so Relay can show whether the last unload saved and the
+last load restored (`kv_cache` in `GET /api/v1/status`, `saved` in a lend).
+
+macOS uses the same file with the `strata` launcher. The adapter adds the save
+directory to a private copy of the config. When the config's `exe` is a Strata
+component, `--engine-root` names the folder of engine versions and `runtime-hash`
+takes that folder; a new version turns the cache off until it is approved again.
+
+```yaml
+    cmd: >-
+      "PYTHON" "strata_cache.py" serve
+      --listen-port ${PORT} --cache-dir "PRIVATE_DIR" --model-id ${MODEL_ID}
+      --profile qwen --probe "kv-cache-probe" --engine-root "ENGINE_VERSIONS"
+      --verified-runtime HASH --
+      "/path/to/strata" serve --config "CONFIG.json"
+      --host 127.0.0.1 --port {upstream_port}
+    cmdStop: /bin/kill -TERM ${PID}
+```
+
+Saves and restores need 2,560 MiB free beyond the state on Apple Silicon. The
+adapter adds `--session-save-reclaim` so Strata may free its own caches first. A
+refused save is reported as `failed`; a refused restore is retried for `--restore-wait`
+(45 s, less for a small snapshot), then the model starts cold and the snapshot is kept. `--restore-timeout`
+(60 s) bounds one attempt.
 
 ```text
 KV_CACHE_PROBE=/path/to/kv-cache-probe.exe python runtime-cache/test_strata_cache.py

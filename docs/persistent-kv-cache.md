@@ -188,6 +188,17 @@ Saves and restores need 2,560 MiB free beyond the state. Saves were refused with
 218-399 MiB missing, and one restore waited 132 s. Loading took 10-16 s warm, and
 a prompt without a restore took 443 s.
 
+The adapter also runs on macOS (`strata serve` command form). On the M1 Max with a
+7,462-token prompt (2026-12-01), the first save was refused 188 MiB under the floor.
+With `--session-save-reclaim`, which the adapter now adds on macOS, the save
+succeeded: lend 6.6 s including it, next turn after a Chandra request 16.1 s with
+7,464 tokens reused, against 52.8 s without a snapshot. At 29,964 tokens
+the save took 1.5 s and the next turn 16.1 s with 29,966 reused. At 104,016 tokens
+(418 s to read) the save was refused for memory, so the next turn read it all again.
+A restore right after another unload can also be refused; the adapter waits and
+retries, and keeps the snapshot. A save refused after Strata's own retries is not
+repeated. Each outcome is reported in Relay's status.
+
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
 silence limit; see [OpenBot timeout findings](openbot.md).

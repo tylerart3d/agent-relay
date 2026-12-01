@@ -1,11 +1,14 @@
-"""Opt-in Windows llama-swap adapter that keeps Strata's prompt cache across unloads.
+"""Opt-in llama-swap adapter for Windows and macOS that keeps Strata's prompt cache across unloads.
 
 On a normal unload it saves the live conversation and then ends Strata. On the next
 load it restores that snapshot before accepting requests. Any cache problem falls
 back to an ordinary cold start: caching never makes the model unavailable.
 
 cmdStop must run `strata_cache.py stop --cache-dir DIR --pid ${PID}`. A forced kill
-of this process ends Strata too, through a kill-on-close job object.
+of this process ends Strata too, on Windows through a kill-on-close job object. On
+macOS cmdStop may also send SIGTERM; Strata stays in llama-swap's process group.
+
+Each load and unload writes its outcome, and nothing else, for Agent Relay to show.
 """
 import argparse
 import ctypes
@@ -14,11 +17,13 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import llama_cache  # noqa: E402  (shared helpers from the llama.cpp adapter)
@@ -30,13 +35,21 @@ VOLATILE_CONFIG = {"_agentrelay_context_source", "log", "port", "host", "open_br
 
 
 class Proxy(llama_cache.Proxy):
-    # On Windows SO_REUSEADDR would let two processes share the port.
-    allow_reuse_address = False
+    # On Windows SO_REUSEADDR would let two processes share the port. On macOS a
+    # quick reload needs it: the old connections keep the port in TIME_WAIT.
+    allow_reuse_address = os.name != "nt"
 
 
 def runtime_hash(engine: str) -> str:
     """Hash the engine fully and sample its sibling libraries and server source."""
     executable = Path(engine).resolve(strict=True)
+    if executable.is_dir():
+        # A component tree: a new engine version changes the identity.
+        digest = hashlib.sha256()
+        for item in sorted(p for p in executable.rglob("*") if p.is_file()):
+            digest.update(str(item.relative_to(executable)).encode())
+            digest.update(file_digest(item, full=True).encode())
+        return digest.hexdigest()
     digest = hashlib.sha256(file_digest(executable, full=True).encode())
     for library in sorted(executable.parent.glob("*.dll")):
         digest.update(library.name.encode())
@@ -68,6 +81,45 @@ def compatibility(config: dict, server: str, runtime: str) -> str:
                 digest.update(str(shard).encode())
                 digest.update(file_digest(shard).encode())
     return digest.hexdigest()
+
+
+OUTCOMES = Path.home() / ".agentrelay" / "kv-cache-outcomes"
+
+
+def record(model, **fields) -> None:
+    """Merge fixed outcome words and times into this model's file. Best effort."""
+    if not model:
+        return
+    try:
+        OUTCOMES.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = OUTCOMES / (urllib.parse.quote(model, safe="-._~") + ".json")
+        try:
+            current = json.loads(path.read_text())
+        except (OSError, ValueError):
+            current = {}
+        now = int(time.time() * 1000)
+        for name, value in fields.items():
+            current[name], current[name + "_at_ms"] = value, now
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(current))
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def validate_posix_command(command: list) -> str:
+    """Return the config path of an exact loopback `strata serve` command."""
+    if len(command) < 2 or not Path(command[0]).is_absolute() or command[1] != "serve":
+        raise ValueError("An absolute strata path and serve are required after --")
+    for flag, expected in [("--host", "127.0.0.1"), ("--port", "{upstream_port}")]:
+        positions = [i for i, arg in enumerate(command) if arg == flag]
+        if len(positions) != 1 or command[positions[0] + 1:positions[0] + 2] != [expected]:
+            raise ValueError(f"Native command must contain exactly {flag} {expected}")
+    positions = [i for i, arg in enumerate(command) if arg == "--config"]
+    if (len(positions) != 1 or positions[0] + 1 >= len(command)
+            or any(x in command for x in ("--parallel", "--batch", "--slot-save-path"))):
+        raise ValueError("Native command must contain exactly one --config and one slot")
+    return command[positions[0] + 1]
 
 
 def validate_command(command: list) -> str:
@@ -117,15 +169,33 @@ def own_job() -> None:
     # The handle stays open for this process's lifetime.
 
 
+def previous_alive(root: Path) -> bool:
+    """A server left by a killed adapter (POSIX has no kill-on-close job)."""
+    try:
+        os.kill(int((root / "strata.pid").read_text()), 0)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def lock_cache(root: Path):
     """Hold the cache for this process, or return None when another one has it."""
-    import msvcrt
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
     handle = (root / "runtime.lock").open("a+b")
     deadline = time.monotonic() + 5
     while True:
         try:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if previous_alive(root):
+                    handle.close()
+                    return None
             return handle
         except OSError:
             if time.monotonic() > deadline:
@@ -134,10 +204,17 @@ def lock_cache(root: Path):
             time.sleep(0.25)
 
 
+class NoRoom(Exception):
+    """A restore Strata refused for now, before reading anything."""
+
+
 def run_probe(args, action: str, endpoint: str, fingerprint: str, timeout: float) -> dict:
     result = subprocess.run([args.probe, action, args.cache_dir, endpoint, args.profile, fingerprint, "strata"],
                             capture_output=True, text=True, timeout=timeout)
     if result.returncode:
+        # Strata refuses before touching anything when memory is short.
+        if action == "restore-fresh" and "HTTP 503" in result.stderr:
+            raise NoRoom
         raise RuntimeError(f"cache {action} failed (exit {result.returncode})")
     return json.loads(result.stdout)
 
@@ -145,31 +222,42 @@ def run_probe(args, action: str, endpoint: str, fingerprint: str, timeout: float
 def end_tree(child) -> None:
     if child is None or child.poll() is not None:
         return
+    if os.name != "nt":
+        # Strata ends its own engine on SIGTERM.
+        llama_cache.terminate(child)
+        return
     subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
     child.wait(timeout=10)
 
 
 def serve(args) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    config_path = validate_command(command)
-    own_job()
+    windows = os.name == "nt"
+    config_path = validate_command(command) if windows else validate_posix_command(command)
+    stopped = threading.Event()
+    if windows:
+        own_job()
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+        signal.signal(signal.SIGINT, lambda *_: stopped.set())
     root = Path(args.cache_dir)
     cache = fingerprint = None
     try:
         if root.is_symlink():
             raise ValueError("cache directory must not be a link")
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         args.cache_dir = str(root.resolve())
         cache = lock_cache(root)
         if cache is None:
             emit("cache_off", reason="in_use")
         else:
             config = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
-            runtime = runtime_hash(config["exe"])
+            runtime = runtime_hash(args.engine_root or config["exe"])
             if runtime != args.verified_runtime:
                 emit("cache_off", reason="runtime_changed", runtime=runtime)
             else:
-                fingerprint = compatibility(config, command[1], runtime)
+                server = command[1] if windows else str(Path(command[0]).resolve(strict=True))
+                fingerprint = compatibility(config, server, runtime)
     except Exception as error:
         emit("cache_off", reason=type(error).__name__)
     with socket.socket() as reserve:
@@ -177,15 +265,29 @@ def serve(args) -> int:
         port = reserve.getsockname()[1]
     endpoint = f"http://127.0.0.1:{port}"
     native = [x.replace("{upstream_port}", str(port)).replace("{cache_dir}", args.cache_dir) for x in command]
+    if fingerprint and not windows:
+        # `strata serve` takes the save directory from its config only.
+        derived = root / "launch-config.json"
+        # The save runs at unload, so Strata may give up its own caches to reach the
+        # free-memory floor, which stays in force.
+        engine_args = list(config.get("args", []))
+        if "--session-save-reclaim" not in engine_args:
+            engine_args.append("--session-save-reclaim")
+        derived.write_text(json.dumps({**config, "args": engine_args, "slot_save_path": args.cache_dir}))
+        native[native.index("--config") + 1] = str(derived)
     stop_file = root / f"stop-{os.getpid()}"
     stop_file.unlink(missing_ok=True)
-    stopped = threading.Event()
+
+    def stopping():
+        return stopped.is_set() or stop_file.exists()
 
     def start():
         child = subprocess.Popen(native)
+        if cache and not windows:
+            (root / "strata.pid").write_text(str(child.pid))
         deadline = time.monotonic() + args.startup_timeout
         while time.monotonic() < deadline:
-            if stop_file.exists():
+            if stopping():
                 end_tree(child)
                 return None
             if child.poll() is not None:
@@ -199,6 +301,7 @@ def serve(args) -> int:
         raise TimeoutError("Strata did not become ready")
 
     child = proxy = None
+    candidates = []
     restored = False
     try:
         if fingerprint:
@@ -212,22 +315,35 @@ def serve(args) -> int:
         if child is None:
             return 0
         if fingerprint:
-            candidates = []
             try:
                 catalog = run_probe(args, "prune", endpoint, fingerprint, 30)
                 candidates = [e for e in catalog["snapshots"] if e["ready"] and e["profile"] == args.profile
                               and e["compatibility"] == fingerprint]
                 if candidates:
                     began = time.monotonic()
-                    result = run_probe(args, "restore-fresh", endpoint, fingerprint, 60)
+                    # Never wait longer than the snapshot could save (500 tokens/s).
+                    wait = min(args.restore_wait, max(e["tokens"] for e in candidates) / 500)
+                    while True:
+                        try:
+                            result = run_probe(args, "restore-fresh", endpoint, fingerprint, args.restore_timeout)
+                            break
+                        except NoRoom:
+                            # The previous model's memory can take a while to return.
+                            if (time.monotonic() - began >= wait or stopping()
+                                    or child.poll() is not None):
+                                raise
+                            stopped.wait(1)
                     restored = True
+                    record(args.model_id, restore="restored")
                     emit("restored", tokens=result["snapshot"]["tokens"],
                          ms=round((time.monotonic() - began) * 1000))
-            except Exception:
+            except Exception as error:
                 # A partial restore must never serve inference.
                 emit("restore_failed_using_cold_start")
+                record(args.model_id, restore="failed")
                 end_tree(child)
-                for entry in candidates:
+                # A snapshot that only lacked memory is still good.
+                for entry in [] if isinstance(error, NoRoom) else candidates:
                     try:
                         run_probe(args, "discard:" + entry["id"], endpoint, fingerprint, 30)
                     except Exception:
@@ -238,8 +354,12 @@ def serve(args) -> int:
         proxy = Proxy(args.listen_port, ("127.0.0.1", port))
         threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
         emit("ready", restored=restored, cache=bool(fingerprint))
+        if not fingerprint:
+            record(args.model_id, restore="off")
+        elif not candidates:
+            record(args.model_id, restore="none")
         pruned = time.monotonic()
-        while not stop_file.exists():
+        while not stopping():
             if child.poll() is not None:
                 raise RuntimeError("Strata exited")
             if fingerprint and time.monotonic() - pruned >= 3600:
@@ -261,13 +381,21 @@ def serve(args) -> int:
                         and slots[0].get("n_prompt_tokens", 0) >= args.min_tokens):
                     began = time.monotonic()
                     result = run_probe(args, "save", endpoint, fingerprint, args.save_timeout)
+                    record(args.model_id, save="saved")
                     emit("saved", tokens=result["snapshot"]["tokens"], bytes=result["snapshot"]["bytes"],
                          ms=round((time.monotonic() - began) * 1000))
                 else:
                     emit("save_skipped_busy_or_short")
+                    # Nothing was asked since a restore: that snapshot is still current.
+                    untouched = (restored and len(slots) == 1 and not slots[0]["is_processing"]
+                                 and not slots[0].get("n_prompt_tokens", 0))
+                    record(args.model_id, save="kept" if untouched else "skipped")
             except Exception:
                 # The pending write is recovered at the next start, after Strata ends.
                 emit("save_failed_or_deadline_exceeded")
+                record(args.model_id, save="failed")
+        else:
+            record(args.model_id, save="off")
         return 0
     finally:
         if proxy:
@@ -276,6 +404,8 @@ def serve(args) -> int:
             proxy.server_close()
         end_tree(child)
         stop_file.unlink(missing_ok=True)
+        if cache and not windows and (child is None or child.poll() is not None):
+            (root / "strata.pid").unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -287,6 +417,13 @@ def main() -> None:
     run.add_argument("--profile", required=True)
     run.add_argument("--probe", required=True)
     run.add_argument("--verified-runtime", required=True)
+    # llama-swap's model id (${MODEL_ID}); names the outcome Relay reports.
+    run.add_argument("--model-id")
+    # For a config whose exe is a Strata component: the folder of its versions.
+    run.add_argument("--engine-root")
+    run.add_argument("--restore-timeout", type=float, default=60)
+    # How long a restore refused for lack of memory is retried.
+    run.add_argument("--restore-wait", type=float, default=45)
     run.add_argument("--startup-timeout", type=int, default=600)
     run.add_argument("--save-timeout", type=float, default=6)
     # A short side prompt must not replace the snapshot of a long conversation.
@@ -305,8 +442,6 @@ def main() -> None:
         Path(args.cache_dir).mkdir(parents=True, exist_ok=True)
         (Path(args.cache_dir) / f"stop-{args.pid}").touch()
         return
-    if os.name != "nt":
-        parser.error("this adapter is for Windows; use llama_cache.py elsewhere")
     if not 1 <= args.save_timeout <= 7:
         parser.error("save-timeout must be between 1 and 7 seconds (Relay unload deadline)")
     sys.exit(serve(args))
