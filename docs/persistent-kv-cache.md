@@ -199,6 +199,12 @@ A restore right after another unload can also be refused; the adapter waits and
 retries, and keeps the snapshot. A save refused after Strata's own retries is not
 repeated. Each outcome is reported in Relay's status.
 
+Strata 0.2.28 (engine 0.1.73) on the M1 Max changed the engine hash, so the
+wrapper reported `cache_off runtime_changed` until it was approved again
+(2026-12-05). Re-verified through Relay with the host idle: a 9,097-token chat
+read cold in 31.9 s; unload saved a 366 MB snapshot; after reload the same chat
+plus one turn (9,125 tokens) restored with 9,092 tokens reused in 2.0 s.
+
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
 silence limit; see [OpenBot timeout findings](openbot.md).
