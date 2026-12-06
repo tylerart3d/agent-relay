@@ -2104,6 +2104,13 @@ fn apply_inference_controls_with(
                                 effort,
                                 effort_is_override,
                             )?;
+                            if effort_is_override {
+                                // A client's enable_thinking:false for a model
+                                // with no off level resolves to its lowest
+                                // level; keeping the flag beside that effort
+                                // makes llama.cpp refuse the request.
+                                clear_thinking_flag(&mut payload);
+                            }
                         }
                     }
                 }
@@ -2440,6 +2447,19 @@ fn set_reasoning_effort(
         }
     }
     Ok(())
+}
+
+/// Remove the client's thinking on/off flag, in the template kwargs and at the top level.
+fn clear_thinking_flag(payload: &mut Value) {
+    if let Some(kwargs) = payload
+        .get_mut("chat_template_kwargs")
+        .and_then(Value::as_object_mut)
+    {
+        kwargs.remove("enable_thinking");
+    }
+    if let Some(root) = payload.as_object_mut() {
+        root.remove("enable_thinking");
+    }
 }
 
 fn clear_reasoning_effort(payload: &mut Value, request_path: &str) -> Result<(), String> {
@@ -3803,6 +3823,39 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["thinking_budget_tokens"], 0);
+    }
+
+    #[test]
+    fn llama_cpp_off_without_off_level_drops_client_thinking_flag() {
+        let mut profile = reasoning_profile();
+        let thinking = profile.inference_controls.thinking.as_mut().unwrap();
+        thinking.adapter = "llama_cpp".into();
+        thinking.efforts = vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+        ];
+        for (body, harness) in [
+            (
+                &br#"{"messages":[],"chat_template_kwargs":{"enable_thinking":false}}"#[..],
+                None,
+            ),
+            (
+                &br#"{"messages":[],"enable_thinking":false}"#[..],
+                Some(ReasoningEffort::Low),
+            ),
+        ] {
+            let (body, effort) =
+                apply_inference_controls("chat/completions", body, &profile, harness)
+                    .expect("apply controls");
+            let body: Value = serde_json::from_slice(&body).expect("decode body");
+            assert_eq!(effort, Some(ReasoningEffort::Low));
+            assert_eq!(body["reasoning_effort"], "low");
+            assert!(body
+                .pointer("/chat_template_kwargs/enable_thinking")
+                .is_none());
+            assert!(body.get("enable_thinking").is_none());
+        }
     }
 
     fn toggle_profile(adapter: &str) -> ModelProfile {
