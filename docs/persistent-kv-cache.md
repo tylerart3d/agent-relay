@@ -205,6 +205,22 @@ wrapper reported `cache_off runtime_changed` until it was approved again
 read cold in 31.9 s; unload saved a 366 MB snapshot; after reload the same chat
 plus one turn (9,125 tokens) restored with 9,092 tokens reused in 2.0 s.
 
+Qwen4 35B-A3B for the bots (2026-12-06), through Relay with a synthetic
+104,979-token chat, both hosts idle:
+
+- WORKSTATION, Strata 0.2.26 UD-IQ3_XXS: cold first token 44.8 s including
+  load; unload saved 104,980 tokens (1.49 GB) in 1.8 s; reload restored in
+  0.8 s and the next turn's first token came at 20.5 s including load.
+- M1 Max, llama.cpp b13024 UD-Q4_K_XL with MTP (`llama_cache.py`): cold first
+  token 291.4 s; unload saved 104,981 tokens (3.26 GB, checkpoints and draft
+  state included) within a 2 s unload; reload restored them and the next turn's
+  first token came at 5.1 s. The llama.cpp save has no free-memory floor, so the
+  113K-token thread that Strata Q2_0 could not save fits here.
+
+The run's PLE table is shard 2 of a two-shard GGUF whose shard 1 was removed
+after the trunk file was built from it. The compatibility fingerprint counts a
+missing sibling shard as absent instead of turning the cache off.
+
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
 silence limit; see [OpenBot timeout findings](openbot.md).

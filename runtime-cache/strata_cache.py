@@ -79,7 +79,9 @@ def compatibility(config: dict, server: str, runtime: str) -> str:
                 path.with_name(f"{match[1]}-{n:05d}-of-{match[2]}.gguf") for n in range(1, int(match[2]) + 1)]
             for shard in shards:
                 digest.update(str(shard).encode())
-                digest.update(file_digest(shard).encode())
+                # A shard removed after a derived file was built from it (the run
+                # names only the other) counts as absent rather than stopping the cache.
+                digest.update(file_digest(shard).encode() if shard.is_file() else b"absent")
     return digest.hexdigest()
 
 

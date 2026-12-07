@@ -76,6 +76,13 @@ class CompatibilityTests(unittest.TestCase):
             self.assertNotEqual(base, cache.compatibility(config, str(server), "other"))
             second.write_bytes(b"changed")
             self.assertNotEqual(base, cache.compatibility(config, str(server), "r"))
+            # A sibling shard the run does not name may be removed; that still changes the identity.
+            named_second = {**config, "args": ["--ple-gguf", str(second)]}
+            present = cache.compatibility(named_second, str(server), "r")
+            first.unlink()
+            absent = cache.compatibility(named_second, str(server), "r")
+            self.assertNotEqual(present, absent)
+            self.assertEqual(absent, cache.compatibility(named_second, str(server), "r"))
 
     def test_posix_command_is_single_slot_loopback_strata_serve(self):
         strata = str(Path(__file__).resolve())
