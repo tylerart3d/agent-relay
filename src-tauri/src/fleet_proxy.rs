@@ -1254,6 +1254,7 @@ async fn client_models(State(state): State<ProxyState>, Path(client): Path<Strin
                 vision: false,
                 tools: false,
                 context: policy.minimum_context,
+                min_context: policy.minimum_context,
             };
             online =
                 !crate::routing::candidates(&routing, &client, &snapshot, &needs, None).is_empty();
@@ -1450,6 +1451,21 @@ async fn client_proxy_request(
                     failures.clone()
                 },
             );
+            // Worded as an OpenAI context-length error so that clients compact
+            // the conversation instead of retrying the same request.
+            let overflow = (failures.is_empty())
+                .then(|| {
+                    crate::routing::context_overflow(
+                        &current_routing,
+                        &client,
+                        &current,
+                        &requirements,
+                    )
+                })
+                .flatten();
+            if let Some(limit) = overflow {
+                return context_length_exceeded(limit, requirements.min_context);
+            }
             let reason = if failures.is_empty() {
                 crate::routing::rejection_message(
                     &current_routing,
@@ -3180,6 +3196,20 @@ fn openai_error(
         .into_response()
 }
 
+/// Refusal for a request larger than every approved model's context, in
+/// OpenAI's wording and code. Agent clients such as OpenCode treat it as
+/// context overflow and compact the conversation instead of retrying.
+fn context_length_exceeded(limit: u32, needed: u32) -> Response {
+    openai_error(
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded",
+        format!(
+            "This model's maximum context length is {limit} tokens. This request needs at \
+             least {needed} tokens. Please reduce the length of the messages."
+        ),
+    )
+}
+
 /// Retryable admission error; no inference has been dispatched.
 pub(crate) fn background_busy(error: String) -> Response {
     let code = if error.starts_with("host_occupied:") {
@@ -3239,6 +3269,19 @@ mod tests {
                 }),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn context_refusal_reads_as_overflow_to_agent_clients() {
+        let response = context_length_exceeded(131072, 161000);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        // Phrases OpenCode's overflow detector matches (packages/ai/src/provider-error.ts).
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("maximum context length is 131072 tokens"));
+        assert!(message.contains("reduce the length of the messages"));
     }
 
     #[tokio::test]

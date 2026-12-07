@@ -227,16 +227,31 @@ pub struct Requirements {
     pub capability: ProfileCapability,
     pub vision: bool,
     pub tools: bool,
+    /// Context that holds the high input estimate plus the full output
+    /// reservation. Models that meet it are preferred.
     pub context: u32,
+    /// Context below which the request cannot fit even by the low input
+    /// estimate. Between the two, only the runtime's tokenizer can tell.
+    pub min_context: u32,
 }
+
+/// Part of the refusal a model gets when its context is below `min_context`.
+const CONTEXT_BELOW: &str = "is below admission estimate/minimum";
 
 /// Admission heuristic, not tokenizer output. Counting every UTF-8 byte as a
 /// token rejected ordinary tool conversations long before their context filled.
-/// Use three ASCII characters per token (with headroom over typical prose), but
-/// retain a byte reservation for non-ASCII text whose tokenization varies more.
-fn estimate_text_tokens(text: &str) -> u64 {
+/// Returns (high, low): the high estimate uses three ASCII characters per token
+/// and a token per non-ASCII byte; the low one five ASCII characters and four
+/// non-ASCII bytes per token, so that it stays below the real count for nearly
+/// all text. A 2026-12 OpenCode thread of tool JSON and English measured about
+/// four characters per token: the high estimate was 1.34 times the real count.
+fn estimate_text_tokens(text: &str) -> (u64, u64) {
     let ascii = text.bytes().filter(u8::is_ascii).count() as u64;
-    ascii.div_ceil(3) + (text.len() as u64 - ascii)
+    let other = text.len() as u64 - ascii;
+    (
+        ascii.div_ceil(3) + other,
+        ascii.div_ceil(5) + other.div_ceil(4),
+    )
 }
 
 /// Reservation for an image whose size cannot be read (remote URLs, unknown
@@ -352,13 +367,17 @@ impl Requirements {
             serde_json::from_slice(body).map_err(|e| format!("Invalid JSON: {e}"))?;
         let mut vision = false;
         let mut unsupported = false;
-        fn inspect(v: &Value, vision: &mut bool, unsupported: &mut bool) -> u64 {
+        fn add((a, b): (u64, u64), (c, d): (u64, u64)) -> (u64, u64) {
+            (a + c, b + d)
+        }
+        fn inspect(v: &Value, vision: &mut bool, unsupported: &mut bool) -> (u64, u64) {
             match v {
                 Value::Object(o) => {
                     let kind = o.get("type").and_then(Value::as_str).unwrap_or("");
                     if ["image_url", "input_image", "image"].contains(&kind) {
                         *vision = true;
-                        return estimate_image_tokens(o);
+                        let image = estimate_image_tokens(o);
+                        return (image, image);
                     }
                     if [
                         "input_audio",
@@ -373,26 +392,21 @@ impl Requirements {
                         *unsupported = true;
                     }
                     // Schema/property names and JSON framing also consume tokens.
-                    2 + o
-                        .iter()
-                        .map(|(key, value)| {
-                            estimate_text_tokens(key) + 2 + inspect(value, vision, unsupported)
-                        })
-                        .sum::<u64>()
+                    o.iter().fold((2, 1), |sum, (key, value)| {
+                        let entry = add(estimate_text_tokens(key), (2, 1));
+                        add(sum, add(entry, inspect(value, vision, unsupported)))
+                    })
                 }
-                Value::Array(a) => {
-                    2 + a
-                        .iter()
-                        .map(|v| inspect(v, vision, unsupported))
-                        .sum::<u64>()
-                }
-                Value::String(s) => estimate_text_tokens(s) + 2,
-                Value::Null => 1,
-                Value::Bool(_) => 1,
+                Value::Array(a) => a
+                    .iter()
+                    .fold((2, 1), |sum, v| add(sum, inspect(v, vision, unsupported))),
+                Value::String(s) => add(estimate_text_tokens(s), (2, 1)),
+                Value::Null => (1, 1),
+                Value::Bool(_) => (1, 1),
                 Value::Number(n) => estimate_text_tokens(&n.to_string()),
             }
         }
-        let input = inspect(&value, &mut vision, &mut unsupported);
+        let (input, input_low) = inspect(&value, &mut vision, &mut unsupported);
         if unsupported {
             return Err("Auto cannot verify this media type; choose a pinned model".into());
         }
@@ -405,7 +419,12 @@ impl Requirements {
             .saturating_add(output)
             .saturating_add(2048)
             .max(minimum_context as u64);
-        let context = u32::try_from(context).map_err(|_| "Request exceeds supported context")?;
+        let context = u32::try_from(context).unwrap_or(u32::MAX);
+        // The runtime ends generation when the context fills, so the output
+        // reservation is a preference, not an admission requirement.
+        let min_context = input_low.saturating_add(2048).max(minimum_context as u64);
+        let min_context =
+            u32::try_from(min_context).map_err(|_| "Request exceeds supported context")?;
         let tools = value
             .get("tools")
             .and_then(Value::as_array)
@@ -419,8 +438,17 @@ impl Requirements {
             vision,
             tools,
             context,
+            min_context,
         })
     }
+}
+
+/// How an eligible model ranks. `short_of` holds the model's context when it
+/// meets only `min_context`: such models follow every model that fits fully.
+#[derive(Debug, Clone, Copy)]
+struct Rank {
+    tier: u8,
+    short_of: Option<u32>,
 }
 
 fn candidate_rank(
@@ -428,7 +456,7 @@ fn candidate_rank(
     snapshot: &FleetSnapshot,
     needs: &Requirements,
     previous: Option<&str>,
-) -> Result<u8, String> {
+) -> Result<Rank, String> {
     let Some((host_id, model_id)) = entry.model.split_once('/') else {
         return Err("invalid host/model identifier".into());
     };
@@ -466,12 +494,13 @@ fn candidate_rank(
     let Some(context) = model.context_length else {
         return Err("context capacity not declared".into());
     };
-    if context < needs.context {
+    if context < needs.min_context {
         return Err(format!(
-            "context capacity {context} is below admission estimate/minimum {} tokens",
-            needs.context
+            "context capacity {context} {CONTEXT_BELOW} {} tokens",
+            needs.min_context
         ));
     }
+    let short_of = (context < needs.context).then_some(context);
     let loaded = host.loaded_model_id.as_deref() == Some(model_id);
     let background_only = host.loaded_model_id.as_deref().is_some_and(|id| {
         host.models
@@ -518,7 +547,7 @@ fn candidate_rank(
     } else {
         2
     };
-    Ok(tier)
+    Ok(Rank { tier, short_of })
 }
 
 /// The `borrowers`' approved models on `host_id`, or why a lend is refused.
@@ -548,6 +577,7 @@ pub fn lend_borrowers(
             vision: false,
             tools: false,
             context: 0,
+            min_context: 0,
         };
         needed |= !models.iter().any(|entry| {
             entry
@@ -631,6 +661,8 @@ pub fn manual_target(snapshot: &FleetSnapshot, saved: &str) -> Result<String, St
 /// A previous choice remains sticky while it is still eligible and loaded.
 /// With `prefer_order`, list position decides first; a busy preferred model
 /// fails reservation and falls through to the next candidate.
+/// Models whose context meets only the low estimate come after all others,
+/// largest context first; their runtime decides whether the prompt fits.
 pub fn candidates(
     config: &RoutingConfig,
     client: &str,
@@ -642,16 +674,48 @@ pub fn candidates(
     let approved = policy.models.as_ref().unwrap_or(&config.models);
     let mut eligible = Vec::new();
     for (index, entry) in approved.iter().enumerate() {
-        if let Ok(tier) = candidate_rank(entry, snapshot, needs, previous) {
-            eligible.push((tier, index, entry.model.clone()));
+        if let Ok(rank) = candidate_rank(entry, snapshot, needs, previous) {
+            eligible.push((rank, index, entry.model.clone()));
         }
     }
+    let short = |rank: &Rank| rank.short_of.map(std::cmp::Reverse);
     if policy.prefer_order {
-        eligible.sort_by_key(|(tier, index, _)| (*index, *tier));
+        eligible.sort_by_key(|(rank, index, _)| (short(rank), *index, rank.tier));
     } else {
-        eligible.sort_by_key(|(tier, index, _)| (*tier, *index));
+        eligible.sort_by_key(|(rank, index, _)| (short(rank), rank.tier, *index));
     }
     eligible.into_iter().map(|(_, _, model)| model).collect()
+}
+
+/// The largest context among approved models refused only because the request
+/// is larger than their context, when no approved model can take the request.
+/// Clients answer an overflow by compacting; any other error they retry.
+pub fn context_overflow(
+    config: &RoutingConfig,
+    client: &str,
+    snapshot: &FleetSnapshot,
+    needs: &Requirements,
+) -> Option<u32> {
+    let policy = config.policy(client);
+    let approved = policy.models.as_ref().unwrap_or(&config.models);
+    approved
+        .iter()
+        .filter(|entry| {
+            candidate_rank(entry, snapshot, needs, None)
+                .is_err_and(|reason| reason.contains(CONTEXT_BELOW))
+        })
+        .filter_map(|entry| {
+            let (host, model) = entry.model.split_once('/')?;
+            snapshot
+                .hosts
+                .iter()
+                .find(|h| h.id == host)?
+                .models
+                .iter()
+                .find(|m| m.id == model)?
+                .context_length
+        })
+        .max()
 }
 
 /// Only reservation/readiness failures can try another host. No inference is submitted here.
@@ -949,6 +1013,7 @@ mod tests {
             vision: false,
             tools: true,
             context: 65536,
+            min_context: 65536,
         };
         (config, snapshot, needs)
     }
@@ -1254,6 +1319,7 @@ mod tests {
         assert!(candidates(&config, "claude_code", &snapshot, &needs, None).is_empty());
         needs.capability = ProfileCapability::Chat;
         needs.context = 262144;
+        needs.min_context = 262144;
         assert!(candidates(&config, "hermes", &snapshot, &needs, None).is_empty());
     }
 
@@ -1321,13 +1387,12 @@ mod tests {
     }
 
     #[test]
-    fn context_guard_still_reserves_output_minimum_unicode_and_schema_keys() {
+    fn context_guard_still_refuses_minimum_unicode_and_schema_keys() {
         let (config, snapshot, _) = fixture();
         for body in [
-            serde_json::json!({"messages":[{"content":"plain text ".repeat(50000)}]}),
-            serde_json::json!({"messages":[], "max_tokens":131072}),
-            serde_json::json!({"messages":[{"content":"漢".repeat(50000)}]}),
-            serde_json::json!({"tools":[{"parameters":{"properties":{ "x".repeat(400000): {"type":"string"}}}}]}),
+            serde_json::json!({"messages":[{"content":"plain text ".repeat(80000)}]}),
+            serde_json::json!({"messages":[{"content":"漢".repeat(200000)}]}),
+            serde_json::json!({"tools":[{"parameters":{"properties":{ "x".repeat(800000): {"type":"string"}}}}]}),
         ] {
             let needs = Requirements::parse(
                 "chat/completions",
@@ -1336,10 +1401,84 @@ mod tests {
             )
             .unwrap();
             assert!(candidates(&config, "openbot", &snapshot, &needs, None).is_empty());
+            // Refused only for size: clients get a context-length error and compact.
+            assert_eq!(
+                context_overflow(&config, "openbot", &snapshot, &needs),
+                Some(131072)
+            );
         }
         let needs = Requirements::parse("chat/completions", b"{}", 262144).unwrap();
         assert_eq!(needs.context, 262144);
         assert!(candidates(&config, "openbot", &snapshot, &needs, None).is_empty());
+        // The output reservation ranks models but does not refuse them.
+        let needs = Requirements::parse(
+            "chat/completions",
+            br#"{"messages":[], "max_tokens":131072}"#,
+            65536,
+        )
+        .unwrap();
+        assert!(needs.context > 131072);
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn long_agent_thread_is_left_to_the_runtime_not_refused_by_the_estimate() {
+        let (mut config, mut snapshot, _) = fixture();
+        // An OpenCode thread of tool JSON, paths and English: about four
+        // characters per real token, 85,000 tokens in about 340,000 characters.
+        let turn = serde_json::json!([
+            {"role":"assistant", "content":"I checked the configuration and the logs for the last run. ", "tool_calls":[{"id":"call_0042", "type":"function", "function":{"name":"read", "arguments":"{\"path\":\"/workspace/src/config/settings.json\"}"}}]},
+            {"role":"tool", "tool_call_id":"call_0042", "content":"{\"retries\": 3, \"timeout_seconds\": 30, \"endpoint\": \"local\", \"notes\": \"The scheduler reads this file at startup.\"}"}
+        ]);
+        let turn_len = serde_json::to_string(&turn).unwrap().len();
+        let messages: Vec<serde_json::Value> = std::iter::repeat_n(turn, 340_000 / turn_len)
+            .flat_map(|t| t.as_array().unwrap().clone())
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": messages,
+            "tools":[{"type":"function", "function":{"name":"read", "parameters":{"type":"object","properties":{}}}}],
+            "max_tokens":16384
+        }))
+        .unwrap();
+        let needs = Requirements::parse("chat/completions", &body, 65536).unwrap();
+        // The high estimate plus OpenCode's output reservation exceeds 131,072;
+        // the low estimate does not.
+        assert!(needs.context > 131072, "{}", needs.context);
+        assert!(needs.min_context < 100_000, "{}", needs.min_context);
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None),
+            ["laptop/qwen", "desktop/qwen"]
+        );
+        assert_eq!(
+            context_overflow(&config, "openbot", &snapshot, &needs),
+            None
+        );
+
+        // A model that fits fully comes first; among the rest the largest
+        // context leads, even against list order.
+        snapshot.hosts[0].models[0].context_length = Some(262144);
+        config.clients.insert(
+            "openbot".into(),
+            ClientPolicy {
+                mode: RouteMode::Auto,
+                models: Some(vec![config.models[1].clone(), config.models[0].clone()]),
+                minimum_context: 65536,
+                prefer_order: true,
+                ..ClientPolicy::default()
+            },
+        );
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None),
+            ["desktop/qwen", "laptop/qwen"]
+        );
+        snapshot.hosts[0].models[0].context_length = Some(98304);
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None),
+            ["laptop/qwen", "desktop/qwen"]
+        );
     }
 
     #[test]
@@ -1480,6 +1619,7 @@ mod tests {
             sampled_at_ms: crate::fleet::now_ms(),
         });
         needs.context = 150000;
+        needs.min_context = 150000;
         let message = rejection_message(&config, "openbot", &snapshot, &needs);
         assert!(message.contains("desktop/qwen: GPU busy"));
         assert!(message.contains("laptop/qwen: context capacity 131072"));

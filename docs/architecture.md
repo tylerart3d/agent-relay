@@ -94,9 +94,16 @@ existing streams, then unloads the machine's models once admitted work finishes.
 Switching back On first cancels that release. A harness launched from Relay in
 Auto starts loading its first eligible model at launch, under the same rules.
 
-Context admission uses a text-token estimate rather than the UTF-8 byte upper
-bound: three ASCII characters per token, non-ASCII byte reservations, tool-schema
-and framing overhead, requested output, and an image allowance. Inline PNG,
+Context admission uses two text-token estimates rather than the UTF-8 byte upper
+bound. The high estimate counts three ASCII characters per token, a token per
+non-ASCII byte, tool-schema and framing overhead, requested output, and an image
+allowance; models whose context holds it are preferred. The low estimate counts
+five ASCII characters and four non-ASCII bytes per token, with no output
+reservation; a model whose context is below it is refused. A model between the
+two is tried after every model that fits fully, largest context first, and its
+runtime decides. When no approved model can take a request and one was refused for
+its size, Relay answers HTTP 400 `context_length_exceeded` in OpenAI's wording, which agent
+clients such as OpenCode treat as overflow and answer by compacting. Inline PNG,
 JPEG, GIF, and WebP images count one token per 28x28 pixels (64 to 16,384) read
 from their headers; remote or unreadable images reserve 16,384 tokens. It also
 enforces the client's configured minimum capacity. The runtime remains the final

@@ -73,7 +73,16 @@ tool-schema keys and JSON framing. Counting every byte as one token falsely
 rejected ordinary tool conversations; this was corrected in 2.1.1. Relay reserves
 requested output (8K when unspecified), 16K per image, and 2K framing headroom.
 Encoded image data is not counted as text. The configured minimum context remains
-a hard floor. This is a heuristic, not exact runtime tokenization: unusual text,
+a hard floor.
+
+That high estimate only ranks models. A model is refused when its context is
+below a low estimate: five ASCII characters or four non-ASCII bytes per token,
+images as above, and 2K headroom, with no output reservation. The high estimate
+was 1.34 times the real count of an OpenCode thread of tool JSON and English and
+refused it at about 84,000 real tokens on a 131,072 context, before OpenCode's
+own compaction point. Models that meet only the low estimate follow every model
+that fits fully, largest context first, and the runtime decides; the runtime
+also ends generation when its context fills. This is a heuristic, not exact runtime tokenization: unusual text,
 templates, or image processing can still exceed capacity. Runtime context errors
 are passed back without replaying the request; unsupported media requires a
 pinned route.
@@ -151,7 +160,11 @@ launch (`control/prepare-auto` for a peer); failure only means the first request
 loads it. It may try another candidate after a readiness
 failure, before submitting inference. Once it sends the prompt, Relay does not
 automatically replay a failed or partially streamed response. Streaming remains
-unbuffered. An empty or exhausted candidate list returns HTTP 503 with
+unbuffered. When no approved model can take a request and one was refused because
+the request is larger than its context, Relay returns HTTP 400 with code
+`context_length_exceeded` and OpenAI's "maximum context length is N tokens"
+wording, so that agent clients compact instead of retrying. Any other empty or
+exhausted candidate list returns HTTP 503 with
 `no_eligible_model` and per-model reasons (up to eight), such as GPU busy, missing
 tool approval, or declared context below the admission estimate/minimum. These
 diagnostics include configuration metadata only, never prompt or tool-result text.
