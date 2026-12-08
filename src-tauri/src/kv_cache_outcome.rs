@@ -46,7 +46,7 @@ impl CacheOutcome {
     }
 }
 
-/// `~/.agentrelay/kv-cache-outcomes`, written by `runtime-cache/strata_cache.py`.
+/// `~/.agentrelay/kv-cache-outcomes`, written by `runtime-cache/strata_cache.py` and `llama_cache.py`.
 fn directory() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(

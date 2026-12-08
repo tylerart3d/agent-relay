@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Optional
+import urllib.parse
 import urllib.request
 
 
@@ -157,17 +158,65 @@ def terminate(child: Optional[subprocess.Popen]) -> None:
         child.wait(timeout=2)
 
 
+MAX_SLOTS = 4
+
+
+def flag_value(command: list[str], flag: str) -> Optional[str]:
+    positions = [i for i, arg in enumerate(command) if arg == flag]
+    if len(positions) != 1 or positions[0] + 1 >= len(command):
+        return None
+    return command[positions[0] + 1]
+
+
 def validate_command(command: list[str]) -> None:
     if not command or not Path(command[0]).is_absolute():
         raise ValueError("An absolute native runtime executable is required after --")
     for flag, expected in [("--host", "127.0.0.1"), ("--port", "{upstream_port}"),
-                           ("--slot-save-path", "{cache_dir}"), ("--parallel", "1")]:
-        positions = [i for i, arg in enumerate(command) if arg == flag]
-        if len(positions) != 1 or command[positions[0] + 1:positions[0] + 2] != [expected]:
+                           ("--slot-save-path", "{cache_dir}")]:
+        if flag_value(command, flag) != expected:
             raise ValueError(f"Native command must contain exactly {flag} {expected}")
-    for alias in ["-np", "-c", "--no-slots"]:
+    # More than one slot lets a short side request use another slot instead of
+    # replacing the long conversation; unload then saves the largest slot. The
+    # slots must share one KV pool so each can still hold the full context.
+    parallel = flag_value(command, "--parallel")
+    if parallel not in [str(n) for n in range(1, MAX_SLOTS + 1)]:
+        raise ValueError(f"Native command must contain exactly --parallel 1 to {MAX_SLOTS}")
+    if parallel != "1" and command.count("--kv-unified") != 1:
+        raise ValueError("More than one slot requires --kv-unified")
+    for alias in ["-np", "-c", "-kvu", "--no-kv-unified", "--no-slots"]:
         if alias in command:
             raise ValueError(f"Unsupported cache profile flag: {alias}")
+
+
+OUTCOMES = Path.home() / ".agentrelay" / "kv-cache-outcomes"
+
+
+def record(model: str, **fields: str) -> None:
+    """Merge fixed outcome words and times into this model's file for Relay's
+    status. Best effort; holds no request content."""
+    if not model or model == "maintenance":
+        return
+    try:
+        OUTCOMES.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = OUTCOMES / (urllib.parse.quote(model, safe="-._~") + ".json")
+        try:
+            current = json.loads(path.read_text())
+        except (OSError, ValueError):
+            current = {}
+        now = int(time.time() * 1000)
+        for name, value in fields.items():
+            current[name], current[name + "_at_ms"] = value, now
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(current))
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def saveable(slots: list) -> bool:
+    """Idle and holding something: the probe then saves the largest slot."""
+    return (bool(slots) and not any(slot["is_processing"] for slot in slots)
+            and any((slot.get("n_prompt_tokens") or 0) > 0 for slot in slots))
 
 
 def main() -> None:
@@ -264,14 +313,18 @@ def main() -> None:
             try:
                 result = run_probe(args, "restore-fresh", endpoint, fingerprint, timeout=120)
                 emit("restored", tokens=result["snapshot"]["tokens"])
+                record(args.profile, restore="restored")
                 restored = True
             except Exception:
+                record(args.profile, restore="failed")
                 # A partial restore must never serve inference. Terminate before
                 # discarding the invalid entry and doing one clean cold start.
                 terminate(child)
                 run_probe(args, "discard:" + candidates[-1]["id"], endpoint, fingerprint)
                 emit("restore_failed_using_cold_start")
                 child = start_native(native)
+        else:
+            record(args.profile, restore="none")
         if stop.is_set():
             return
         proxy = Proxy(args.listen_port, ("127.0.0.1", upstream_port))
@@ -291,13 +344,16 @@ def main() -> None:
         proxy = None
         try:
             slots = read_json(endpoint, "/slots", timeout=0.5)
-            if len(slots) == 1 and not slots[0]["is_processing"] and slots[0].get("n_prompt_tokens", 0):
+            if saveable(slots):
                 result = run_probe(args, "save", endpoint, fingerprint, timeout=args.save_timeout)
                 emit("saved", tokens=result["snapshot"]["tokens"], bytes=result["snapshot"]["bytes"])
+                record(args.profile, save="saved")
             else:
                 emit("save_skipped_busy_or_empty")
+                record(args.profile, save="skipped")
         except Exception:
             emit("save_failed_or_deadline_exceeded")
+            record(args.profile, save="failed")
     finally:
         if proxy:
             proxy.shutdown()

@@ -1,6 +1,6 @@
 # Opt-in llama.cpp disk cache adapter
 
-This POSIX adapter currently supports tested, single-slot llama.cpp profiles.
+This POSIX adapter supports tested llama.cpp profiles with one to four slots.
 It uses Python 3.9+ (standard library only) plus Agent Relay's native retention
 helper. It is deployed separately from the tray app. Windows Strata uses
 `strata_cache.py`; see [Strata](#strata-windows-and-macos). Read
@@ -20,8 +20,9 @@ helper. It is deployed separately from the tray app. Windows Strata uses
    dylibs. Do not substitute a version string or hash of the Python launcher.
 5. Wrap the model's existing command in its source manifest/generator. Preserve
    context, sampling, model/projector paths and TTL. The native command must use
-   `--host 127.0.0.1 --port {upstream_port} --parallel 1` and add
-   `--slot-save-path {cache_dir}`. Keep `--ctx-size` visible for Relay overrides.
+   `--host 127.0.0.1 --port {upstream_port} --parallel N` (1 to 4) and add
+   `--slot-save-path {cache_dir}`. With more than one slot, add `--kv-unified` so
+   every slot can use the whole context. Keep `--ctx-size` visible for Relay overrides.
 
 Example (replace illustrative absolute paths and `TESTED_RUNTIME_DIGEST`):
 
@@ -45,7 +46,14 @@ models:
 `${PORT}` and `${PID}` are llama-swap substitutions. `{upstream_port}` and
 `{cache_dir}` are wrapper substitutions. `cmdStop` must signal the wrapper PID
 only, so the child can serialize before exiting. The child stays in llama-swap's
-process group for forced cleanup. Do not add `--no-slots` or multiple slots.
+process group for forced cleanup. Do not add `--no-slots`.
+
+On unload the wrapper saves the idle slot that holds the most tokens, and a new
+process restores it into slot 0. Use two slots when a client sends short side
+requests (titles, summaries) between turns of a long conversation: the side
+request then takes the other slot, and the long conversation is what gets saved.
+With one slot, whatever ran last is saved. Each save and restore result is
+written to `~/.agentrelay/kv-cache-outcomes` and shown in Relay's status.
 
 6. Schedule the following through a user LaunchAgent (`StartInterval: 3600`,
    `RunAtLoad: true`), using a `ProgramArguments` array with absolute paths:
