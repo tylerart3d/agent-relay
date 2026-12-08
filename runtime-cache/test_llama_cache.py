@@ -36,13 +36,14 @@ class CacheWrapperTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 cache.compatibility(["/runtime", str(first)], "build")
 
-    def test_enforces_private_runtime_and_unified_kv_for_several_slots(self):
+    def test_enforces_private_runtime_and_separate_kv_for_several_slots(self):
         command = [str(Path(__file__).resolve()), "--host", "127.0.0.1", "--port", "{upstream_port}",
                    "--slot-save-path", "{cache_dir}", "--parallel", "1"]
         cache.validate_command(command)
-        cache.validate_command(command[:-1] + ["2", "--kv-unified"])
+        cache.validate_command(command[:-1] + ["2", "--no-kv-unified"])
         for invalid in [command + ["--parallel", "4"], command[:-1] + ["2"],
-                        command[:-1] + ["5", "--kv-unified"], command[:-1] + ["2", "-kvu"],
+                        command[:-1] + ["5", "--no-kv-unified"], command[:-1] + ["2", "--kv-unified"],
+                        command[:-1] + ["2", "--no-kv-unified", "-kvu"],
                         command[:-2], [x.replace("127.0.0.1", "0.0.0.0") for x in command]]:
             with self.assertRaises(ValueError):
                 cache.validate_command(invalid)
