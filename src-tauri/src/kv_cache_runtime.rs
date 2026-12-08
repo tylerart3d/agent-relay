@@ -9,12 +9,49 @@ use serde::Deserialize;
 
 use crate::kv_cache::{CacheIdentity, CacheStore, Snapshot};
 
+/// The runtime's slots seen as one cache: busy if any slot is processing, and
+/// the tokens of the slot that holds the most. Saving that slot keeps the
+/// longest conversation when a short request used another slot last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotState {
     pub busy: bool,
     // llama.cpp omits this until the slot has a generation task, including
-    // immediately after restoring into a freshly started process.
+    // immediately after restoring into a freshly started process. None means
+    // no slot reports a positive count and at least one omits it.
     pub tokens: Option<u64>,
+    /// The slot holding `tokens`; save targets it. Restores always use slot 0.
+    pub slot: u64,
+}
+
+impl SlotState {
+    /// Combine per-slot `(id, busy, tokens)` readings.
+    pub fn from_slots(slots: &[(u64, bool, Option<u64>)]) -> Result<Self, String> {
+        if slots.is_empty() || !slots.iter().any(|(id, _, _)| *id == 0) {
+            return Err("KV persistence requires slot 0".into());
+        }
+        let busy = slots.iter().any(|(_, busy, _)| *busy);
+        let largest = slots
+            .iter()
+            .filter_map(|(id, _, tokens)| tokens.filter(|t| *t > 0).map(|t| (t, *id)))
+            // Equal counts keep the lowest slot id.
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        Ok(match largest {
+            Some((tokens, slot)) => Self {
+                busy,
+                tokens: Some(tokens),
+                slot,
+            },
+            None => Self {
+                busy,
+                tokens: if slots.iter().any(|(_, _, tokens)| tokens.is_none()) {
+                    None
+                } else {
+                    Some(0)
+                },
+                slot: 0,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +72,7 @@ pub trait SlotBackend {
     fn save(
         &self,
         filename: &str,
+        slot: u64,
     ) -> impl std::future::Future<Output = Result<SavedState, String>> + Send;
     fn restore(
         &self,
@@ -72,7 +110,7 @@ pub async fn save_idle(
         return Ok(SaveOutcome::Empty);
     };
     let pending = store.reserve(identity, now_ms)?;
-    let saved = backend.save(&pending.filename()).await?;
+    let saved = backend.save(&pending.filename(), state.slot).await?;
     // A held conversation includes the reply, so it is at least the prompt. Fewer
     // tokens mean a cancelled or changed slot.
     let complete = if backend.prompt_count_only() {
@@ -229,7 +267,12 @@ impl HttpSlotBackend {
         .map_err(|_| "KV runtime operation timed out; it may still be running".to_owned())?
     }
 
-    fn action(&self, action: &str, filename: &str) -> Result<reqwest::RequestBuilder, String> {
+    fn action(
+        &self,
+        action: &str,
+        filename: &str,
+        slot: u64,
+    ) -> Result<reqwest::RequestBuilder, String> {
         let id = filename
             .strip_suffix(".bin")
             .ok_or("Invalid snapshot filename")?;
@@ -238,7 +281,11 @@ impl HttpSlotBackend {
         }
         Ok(self
             .client
-            .post(self.base.join(&format!("slots/0?action={action}")).unwrap())
+            .post(
+                self.base
+                    .join(&format!("slots/{slot}?action={action}"))
+                    .unwrap(),
+            )
             .json(&serde_json::json!({"filename":filename})))
     }
 }
@@ -258,18 +305,21 @@ impl SlotBackend for HttpSlotBackend {
         let slots: Vec<Slot> = self
             .json(self.client.get(self.base.join("slots").unwrap()))
             .await?;
-        if slots.len() != 1 || slots[0].id != 0 {
+        // Strata's per-slot counts are prompt sizes, not held state; only one
+        // slot has been validated there.
+        if slots.is_empty() || slots.len() > 16 || (self.prompt_count_only && slots.len() != 1) {
             return Err(
-                "KV persistence currently requires exactly one loaded slot (slot 0)".into(),
+                "KV persistence requires one Strata slot or at most 16 llama.cpp slots".into(),
             );
         }
-        Ok(SlotState {
-            busy: slots[0].is_processing,
-            tokens: slots[0].n_prompt_tokens,
-        })
+        let readings: Vec<_> = slots
+            .iter()
+            .map(|slot| (slot.id, slot.is_processing, slot.n_prompt_tokens))
+            .collect();
+        SlotState::from_slots(&readings)
     }
 
-    async fn save(&self, filename: &str) -> Result<SavedState, String> {
+    async fn save(&self, filename: &str, slot: u64) -> Result<SavedState, String> {
         #[derive(Deserialize)]
         struct Save {
             id_slot: u64,
@@ -277,8 +327,8 @@ impl SlotBackend for HttpSlotBackend {
             n_saved: u64,
             n_written: u64,
         }
-        let saved: Save = self.json(self.action("save", filename)?).await?;
-        if saved.id_slot != 0 || saved.filename != filename {
+        let saved: Save = self.json(self.action("save", filename, slot)?).await?;
+        if saved.id_slot != slot || saved.filename != filename {
             return Err("KV save response did not identify the requested file and slot".into());
         }
         Ok(SavedState {
@@ -294,7 +344,7 @@ impl SlotBackend for HttpSlotBackend {
             filename: String,
             n_restored: u64,
         }
-        let restored: Restore = self.json(self.action("restore", filename)?).await?;
+        let restored: Restore = self.json(self.action("restore", filename, 0)?).await?;
         if restored.id_slot != 0 || restored.filename != filename {
             return Err("KV restore response did not identify the requested file and slot".into());
         }
@@ -322,7 +372,7 @@ mod tests {
         async fn state(&self) -> Result<SlotState, String> {
             Ok(*self.state.lock().unwrap())
         }
-        async fn save(&self, filename: &str) -> Result<SavedState, String> {
+        async fn save(&self, filename: &str, _: u64) -> Result<SavedState, String> {
             fs::write(self.root.join(filename), b"state").unwrap();
             self.state.lock().unwrap().tokens = Some(0);
             Ok(SavedState {
@@ -345,7 +395,7 @@ mod tests {
         async fn state(&self) -> Result<SlotState, String> {
             Ok(*self.state.lock().unwrap())
         }
-        async fn save(&self, filename: &str) -> Result<SavedState, String> {
+        async fn save(&self, filename: &str, _: u64) -> Result<SavedState, String> {
             fs::write(self.root.join(filename), b"state").unwrap();
             if self.fail {
                 return Err("simulated timeout".into());
@@ -378,6 +428,7 @@ mod tests {
                 state: Mutex::new(SlotState {
                     busy: false,
                     tokens: Some(tokens),
+                    slot: 0,
                 }),
                 fail,
             }
@@ -433,6 +484,7 @@ mod tests {
             state: Mutex::new(SlotState {
                 busy: false,
                 tokens: Some(prompt),
+                slot: 0,
             }),
             held,
         };
@@ -500,6 +552,7 @@ mod tests {
         *backend.state.lock().unwrap() = SlotState {
             busy: true,
             tokens: Some(100),
+            slot: 0,
         };
         assert_eq!(
             save_idle(&mut store, &backend, &identity(), 2)
@@ -526,6 +579,139 @@ mod tests {
     }
 
     #[test]
+    fn slot_state_picks_the_slot_holding_the_most_tokens() {
+        // A short side request in slot 0 must not hide the long conversation.
+        let state =
+            SlotState::from_slots(&[(0, false, Some(3_061)), (1, false, Some(96_467))]).unwrap();
+        assert_eq!(
+            (state.busy, state.tokens, state.slot),
+            (false, Some(96_467), 1)
+        );
+        let state = SlotState::from_slots(&[(0, false, Some(500)), (1, true, None)]).unwrap();
+        assert_eq!((state.busy, state.tokens, state.slot), (true, Some(500), 0));
+        // Ties keep the lowest id; empty and unknown slots are not "empty".
+        let tie = SlotState::from_slots(&[(1, false, Some(7)), (0, false, Some(7))]).unwrap();
+        assert_eq!(tie.slot, 0);
+        assert_eq!(
+            SlotState::from_slots(&[(0, false, Some(0)), (1, false, Some(0))])
+                .unwrap()
+                .tokens,
+            Some(0)
+        );
+        assert_eq!(
+            SlotState::from_slots(&[(0, false, Some(0)), (1, false, None)])
+                .unwrap()
+                .tokens,
+            None
+        );
+        assert!(SlotState::from_slots(&[]).is_err());
+        assert!(SlotState::from_slots(&[(1, false, Some(5))]).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_adapter_saves_the_largest_slot_and_restores_into_slot_zero() {
+        use axum::{
+            extract::{Path as UrlPath, Query, State},
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::{collections::HashMap, sync::Arc};
+        type Slots = Arc<Mutex<Vec<u64>>>;
+        async fn slots(State((_, slots)): State<(PathBuf, Slots)>) -> Json<Value> {
+            let slots = slots.lock().unwrap();
+            Json(Value::Array(
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(|(id, n)| json!({"id":id,"is_processing":false,"n_prompt_tokens":n}))
+                    .collect(),
+            ))
+        }
+        async fn action(
+            State((root, slots)): State<(PathBuf, Slots)>,
+            UrlPath(id): UrlPath<usize>,
+            Query(query): Query<HashMap<String, String>>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let filename = body["filename"].as_str().unwrap();
+            let mut slots = slots.lock().unwrap();
+            if query["action"] == "save" {
+                fs::write(root.join(filename), slots[id].to_string()).unwrap();
+                Json(json!({"id_slot":id,"filename":filename,"n_saved":slots[id],"n_written":5}))
+            } else {
+                let tokens: u64 = fs::read_to_string(root.join(filename))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                slots[id] = tokens;
+                Json(json!({"id_slot":id,"filename":filename,"n_restored":tokens}))
+            }
+        }
+        let fixture = Fixture::new();
+        let mut store = CacheStore::open(&fixture.root).unwrap();
+        let state: Slots = Arc::new(Mutex::new(vec![3_061, 96_467]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/slots", get(slots))
+            .route("/slots/{id}", post(action))
+            .with_state((fixture.root.clone(), state.clone()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = HttpSlotBackend::new(&endpoint).unwrap();
+        let SaveOutcome::Saved(saved) = save_idle(&mut store, &backend, &identity(), 1)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(saved.tokens, 96_467);
+        // Fresh process: both slots empty; the conversation returns to slot 0.
+        *state.lock().unwrap() = vec![0, 0];
+        assert!(matches!(
+            restore_fresh(&mut store, &backend, &identity(), 2)
+                .await
+                .unwrap(),
+            RestoreOutcome::Restored(_)
+        ));
+        assert_eq!(*state.lock().unwrap(), vec![96_467, 0]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn strata_refuses_more_than_one_slot() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/slots",
+            get(|| async {
+                Json(json!([
+                    {"id":0,"is_processing":false,"n_prompt_tokens":5},
+                    {"id":1,"is_processing":false,"n_prompt_tokens":9}
+                ]))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(HttpSlotBackend::strata(&endpoint)
+            .unwrap()
+            .state()
+            .await
+            .is_err());
+        assert_eq!(
+            HttpSlotBackend::new(&endpoint)
+                .unwrap()
+                .state()
+                .await
+                .unwrap()
+                .slot,
+            1
+        );
+        server.abort();
+    }
+
+    #[test]
     fn only_loopback_runtime_and_managed_filenames_are_accepted() {
         for endpoint in [
             "https://127.0.0.1:5800",
@@ -537,9 +723,9 @@ mod tests {
             assert!(HttpSlotBackend::new(endpoint).is_err());
         }
         let backend = HttpSlotBackend::new("http://127.0.0.1:5800").unwrap();
-        assert!(backend.action("save", "../outside.bin").is_err());
+        assert!(backend.action("save", "../outside.bin", 0).is_err());
         assert!(backend
-            .action("save", &format!("{}.bin", Uuid::new_v4()))
+            .action("save", &format!("{}.bin", Uuid::new_v4()), 1)
             .is_ok());
     }
 

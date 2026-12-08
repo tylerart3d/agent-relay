@@ -36,14 +36,43 @@ class CacheWrapperTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 cache.compatibility(["/runtime", str(first)], "build")
 
-    def test_enforces_private_single_slot_runtime(self):
+    def test_enforces_private_runtime_and_unified_kv_for_several_slots(self):
         command = [str(Path(__file__).resolve()), "--host", "127.0.0.1", "--port", "{upstream_port}",
                    "--slot-save-path", "{cache_dir}", "--parallel", "1"]
         cache.validate_command(command)
+        cache.validate_command(command[:-1] + ["2", "--kv-unified"])
         for invalid in [command + ["--parallel", "4"], command[:-1] + ["2"],
-                        [x.replace("127.0.0.1", "0.0.0.0") for x in command]]:
+                        command[:-1] + ["5", "--kv-unified"], command[:-1] + ["2", "-kvu"],
+                        command[:-2], [x.replace("127.0.0.1", "0.0.0.0") for x in command]]:
             with self.assertRaises(ValueError):
                 cache.validate_command(invalid)
+
+    def test_unload_saves_when_idle_and_any_slot_holds_tokens(self):
+        side, conversation = {"id": 0, "is_processing": False, "n_prompt_tokens": 3061}, \
+            {"id": 1, "is_processing": False, "n_prompt_tokens": 96467}
+        self.assertTrue(cache.saveable([side, conversation]))
+        # A slot that never ran omits its count.
+        self.assertTrue(cache.saveable([{"id": 0, "is_processing": False}, conversation]))
+        self.assertFalse(cache.saveable([side, dict(conversation, is_processing=True)]))
+        self.assertFalse(cache.saveable([{"id": 0, "is_processing": False, "n_prompt_tokens": 0},
+                                         {"id": 1, "is_processing": False}]))
+        self.assertFalse(cache.saveable([]))
+
+    def test_outcomes_are_recorded_per_profile_without_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = cache.OUTCOMES
+            cache.OUTCOMES = Path(directory) / "kv-cache-outcomes"
+            try:
+                cache.record("qwen4/bot", restore="restored")
+                cache.record("qwen4/bot", save="saved")
+                cache.record("maintenance", save="saved")
+                files = list(cache.OUTCOMES.iterdir())
+                self.assertEqual([f.name for f in files], ["qwen4%2Fbot.json"])
+                data = json.loads(files[0].read_text())
+                self.assertEqual((data["restore"], data["save"]), ("restored", "saved"))
+                self.assertEqual(set(data), {"restore", "restore_at_ms", "save", "save_at_ms"})
+            finally:
+                cache.OUTCOMES = original
 
     def test_streaming_bytes_and_disconnect_propagate(self):
         upstream = socket.socket()

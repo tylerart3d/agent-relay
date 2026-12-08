@@ -221,6 +221,20 @@ The run's PLE table is shard 2 of a two-shard GGUF whose shard 1 was removed
 after the trunk file was built from it. The compatibility fingerprint counts a
 missing sibling shard as absent instead of turning the cache off.
 
+### OpenBot side requests evict the conversation - 2026-12-08
+
+On the M1 bot profile (one slot, 900 s TTL), OpenBot follows each burst of turns
+with a short request of 2,600 to 3,100 tokens. It replaced the 90K+ conversation
+in the slot. llama.cpp's RAM prompt cache brought the conversation back while the
+model stayed loaded, but unload saved the slot, so the snapshot held the side
+request (3,061 tokens on 12-07). After reloads, 69K to 77K prompts were read from
+scratch: first token 181 to 203 s.
+
+The adapter now accepts up to four slots with `--kv-unified` and saves the idle
+slot holding the most tokens; restore always targets slot 0 of a fresh process.
+Strata still requires one slot. The llama.cpp adapter now reports save and
+restore outcomes to Relay's status, as the Strata adapter does.
+
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
 silence limit; see [OpenBot timeout findings](openbot.md).
