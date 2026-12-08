@@ -230,8 +230,14 @@ model stayed loaded, but unload saved the slot, so the snapshot held the side
 request (3,061 tokens on 12-07). After reloads, 69K to 77K prompts were read from
 scratch: first token 181 to 203 s.
 
-The adapter now accepts up to four slots with `--kv-unified` and saves the idle
-slot holding the most tokens; restore always targets slot 0 of a fresh process.
+The adapter now accepts up to four slots with `--no-kv-unified` and saves the
+idle slot holding the most tokens; restore always targets slot 0 of a fresh
+process. Live on the M1: with a unified KV pool, the conversation's idle slot
+reported 0 tokens once the side request started in the other slot, and at the
+default 0.1 prompt similarity the side request reused the conversation's slot.
+With separate KV and `--slot-prompt-similarity 0.5`, a 12.6K-token conversation
+stayed in slot 0 while the side request used slot 1, and the next turn read in
+1.6 s instead of 27 s.
 Strata still requires one slot. The llama.cpp adapter now reports save and
 restore outcomes to Relay's status, as the Strata adapter does.
 

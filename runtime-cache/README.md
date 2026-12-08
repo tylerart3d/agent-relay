@@ -21,8 +21,9 @@ helper. It is deployed separately from the tray app. Windows Strata uses
 5. Wrap the model's existing command in its source manifest/generator. Preserve
    context, sampling, model/projector paths and TTL. The native command must use
    `--host 127.0.0.1 --port {upstream_port} --parallel N` (1 to 4) and add
-   `--slot-save-path {cache_dir}`. With more than one slot, add `--kv-unified` so
-   every slot can use the whole context. Keep `--ctx-size` visible for Relay overrides.
+   `--slot-save-path {cache_dir}`. With more than one slot, add `--no-kv-unified`
+   and multiply `--ctx-size` by the slot count: each slot gets its share. In a
+   unified pool llama.cpp empties an idle slot when another starts. Keep `--ctx-size` visible for Relay overrides.
 
 Example (replace illustrative absolute paths and `TESTED_RUNTIME_DIGEST`):
 
@@ -52,6 +53,8 @@ On unload the wrapper saves the idle slot that holds the most tokens, and a new
 process restores it into slot 0. Use two slots when a client sends short side
 requests (titles, summaries) between turns of a long conversation: the side
 request then takes the other slot, and the long conversation is what gets saved.
+Raise `--slot-prompt-similarity` (0.5 works for OpenBot): at the default 0.1 a
+short request that shares only the chat template reuses the conversation's slot.
 With one slot, whatever ran last is saved. Each save and restore result is
 written to `~/.agentrelay/kv-cache-outcomes` and shown in Relay's status.
 

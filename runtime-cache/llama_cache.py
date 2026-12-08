@@ -176,14 +176,15 @@ def validate_command(command: list[str]) -> None:
         if flag_value(command, flag) != expected:
             raise ValueError(f"Native command must contain exactly {flag} {expected}")
     # More than one slot lets a short side request use another slot instead of
-    # replacing the long conversation; unload then saves the largest slot. The
-    # slots must share one KV pool so each can still hold the full context.
+    # replacing the long conversation; unload then saves the largest slot.
+    # Slots need separate KV: with a unified pool llama.cpp empties an idle
+    # slot when another one starts, so the conversation would not be there.
     parallel = flag_value(command, "--parallel")
     if parallel not in [str(n) for n in range(1, MAX_SLOTS + 1)]:
         raise ValueError(f"Native command must contain exactly --parallel 1 to {MAX_SLOTS}")
-    if parallel != "1" and command.count("--kv-unified") != 1:
-        raise ValueError("More than one slot requires --kv-unified")
-    for alias in ["-np", "-c", "-kvu", "--no-kv-unified", "--no-slots"]:
+    if parallel != "1" and command.count("--no-kv-unified") != 1:
+        raise ValueError("More than one slot requires --no-kv-unified")
+    for alias in ["-np", "-c", "-kvu", "-no-kvu", "--kv-unified", "--no-slots"]:
         if alias in command:
             raise ValueError(f"Unsupported cache profile flag: {alias}")
 
