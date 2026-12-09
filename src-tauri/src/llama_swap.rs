@@ -505,22 +505,18 @@ impl LlamaSwapSupervisor {
         Ok(true)
     }
 
-    /// No native work on a background model. Unloaded is safe; unsupported or
-    /// unavailable activity is not. Only llama.cpp has a slot probe, so another
-    /// lent runtime counts llama-swap's in-flight requests instead.
+    /// No native work on a background model. Unloaded is safe; unavailable
+    /// activity is not. Only llama.cpp has a slot probe, so another runtime (a
+    /// lent model, or an MLX background profile such as a document reader)
+    /// counts the requests Relay has in flight instead. Its clients must use
+    /// Relay, as every background client must.
     async fn native_idle(&self, model: &str) -> Result<bool, String> {
         let unprobed = self
             .local_host_status()?
             .models
             .iter()
             .any(|m| m.id == model && m.runtime != "llama.cpp");
-        if unprobed
-            && self
-                .admissions
-                .lent_models(Some(model))
-                .iter()
-                .any(|m| m == model)
-        {
+        if unprobed {
             return Ok(!self.model_inflight(model));
         }
         let capacity = self.model_capacity(model).await?;
@@ -3868,6 +3864,58 @@ mod tests {
         drop(reply);
         // Nothing was unloaded by the check itself; the load path does that.
         assert!(events.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_mlx_background_model_counts_relay_requests_as_its_activity() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // No /slots route: an MLX server has no slot probe.
+        let app = Router::new()
+            .route("/v1/models", get(|| async {
+                Json(serde_json::json!({"data":[
+                    {"id":"docling","status":{"value":"loaded"},"meta":{"llamaswap":{"runtime":"mlx","priority":"background","context_slots":8}}},
+                    {"id":"chat","status":{"value":"unloaded"},"meta":{"llamaswap":{"runtime":"llama.cpp"}}}
+                ]}))
+            }))
+            .route("/running", get(move || async move {
+                Json(serde_json::json!({"running":[{"model":"docling","state":"ready","proxy":format!("http://{address}")}]}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory =
+            std::env::temp_dir().join(format!("relay-mlx-background-{}", uuid::Uuid::new_v4()));
+        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
+        config.llama_swap.listen_address = address.to_string();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(
+                &config.llama_swap,
+                &directory,
+                fleet.clone(),
+                Arc::new(TelemetryStore::new(&directory).unwrap()),
+            )
+            .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        // Before 2.11.6 this was an error, so a foreground request could never
+        // reclaim the machine from an MLX background model.
+        assert!(supervisor.native_idle("docling").await.unwrap());
+        // llama-swap reports a page in flight.
+        supervisor.inflight.write().unwrap().push(InflightRequest {
+            id: "page".into(),
+            model: "docling".into(),
+        });
+        assert!(!supervisor.native_idle("docling").await.unwrap());
+        supervisor.inflight.write().unwrap().clear();
+        assert!(supervisor.native_idle("docling").await.unwrap());
         server.abort();
     }
 
