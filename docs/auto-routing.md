@@ -236,9 +236,11 @@ model/tools/vision/context/availability/GPU checks remain. The destination close
 background admission atomically and drains accepted pages for up to **90 seconds**.
 If any remain, it signals and cancels only that background profile's requests,
 unloads that profile, verifies it stopped, and prepares the approved interactive
-model. There is no forced unload of other profiles. Unknown native slot activity
-fails closed; this release supports llama.cpp background profiles. All background
-clients must use Relay for admission control.
+model. There is no forced unload of other profiles. For llama.cpp profiles Relay
+also reads native slot activity, and an unreadable slot probe fails closed. Other
+runtimes, such as an MLX document reader served by `mlx_vlm.server` (2.12.0), have
+no slot probe: Relay counts llama-swap's in-flight requests for that profile
+instead. All background clients must use Relay for admission control.
 
 Background work **never replaces a resident foreground model**, even when it has
 no active requests. This applies to pinned inference, Auto, and control loads.
