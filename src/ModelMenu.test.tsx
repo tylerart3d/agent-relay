@@ -471,6 +471,16 @@ describe("ModelMenu controls", () => {
       },
     }));
     expect(await screen.findByText(/Extra high · unlimited reasoning/)).toBeTruthy();
+    // Extra high can be saved for a harness too (Qwen4's top level).
+    await user.selectOptions(select, "xhigh");
+    await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("set_routing_config", {
+      routing: {
+        models: [],
+        clients: {
+          [connector]: { mode: "pinned", models: null, minimum_context: 65536, reasoning_effort: "xhigh" },
+        },
+      },
+    }));
     expect(tauri.invoke).not.toHaveBeenCalledWith("load_model", expect.anything());
   });
   it("requires an explicit force confirmation before replacing an active model", async () => {

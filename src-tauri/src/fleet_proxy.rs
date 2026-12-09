@@ -2061,10 +2061,10 @@ fn apply_inference_controls_with(
                         ReasoningEffort::Off => "none",
                         ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
                         ReasoningEffort::Medium => "medium",
-                        ReasoningEffort::On
-                        | ReasoningEffort::High
-                        | ReasoningEffort::Xhigh
-                        | ReasoningEffort::Max => "high",
+                        ReasoningEffort::On | ReasoningEffort::High => "high",
+                        // Reached only when the profile lists xhigh (Qwen4); Strata
+                        // reads max as xhigh too.
+                        ReasoningEffort::Xhigh | ReasoningEffort::Max => "xhigh",
                     };
                     if effort_is_override {
                         clear_reasoning_effort(&mut payload, request_path)?;
@@ -3850,6 +3850,64 @@ mod tests {
         assert!(high
             .pointer("/chat_template_kwargs/enable_thinking")
             .is_none());
+    }
+
+    #[test]
+    fn strata_qwen4_passes_xhigh_through_with_no_reasoning_limit() {
+        // Qwen4's card: off, low, high, xhigh, and no token limit per level.
+        let mut profile = reasoning_profile();
+        let thinking = profile.inference_controls.thinking.as_mut().unwrap();
+        thinking.adapter = "strata".into();
+        thinking.efforts = vec![
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+        ];
+        thinking.default_effort = Some(ReasoningEffort::Low);
+        thinking.budget_min = None;
+        thinking.budget_max = None;
+        thinking.default_budget = None;
+        thinking.effort_budgets = [
+            (ReasoningEffort::Low, 0),
+            (ReasoningEffort::High, 0),
+            (ReasoningEffort::Xhigh, 0),
+        ]
+        .into();
+        let apply = |body: &[u8], harness: Option<ReasoningEffort>| -> (Value, ReasoningEffort) {
+            let (body, effort) =
+                apply_inference_controls("chat/completions", body, &profile, harness).unwrap();
+            (serde_json::from_slice(&body).unwrap(), effort.unwrap())
+        };
+        for (asked, sent) in [
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+            ("high", "high"),
+            ("medium", "high"),
+            ("low", "low"),
+        ] {
+            let (body, _) = apply(
+                format!(r#"{{"reasoning_effort":"{asked}"}}"#).as_bytes(),
+                None,
+            );
+            assert_eq!(body["reasoning_effort"], sent, "{asked}");
+            assert_eq!(body["reasoning_budget_tokens"], 0, "{asked}: unlimited");
+        }
+        // A harness saved at xhigh reaches the model as xhigh.
+        let (body, effort) = apply(br#"{"messages":[]}"#, Some(ReasoningEffort::Xhigh));
+        assert_eq!(
+            (body["reasoning_effort"].as_str(), effort),
+            (Some("xhigh"), ReasoningEffort::Xhigh)
+        );
+        // The profile default stays low.
+        let (body, effort) = apply(br#"{"messages":[]}"#, None);
+        assert_eq!(
+            (body["reasoning_effort"].as_str(), effort),
+            (Some("low"), ReasoningEffort::Low)
+        );
+        let (off, _) = apply(br#"{"messages":[]}"#, Some(ReasoningEffort::Off));
+        assert_eq!(off["reasoning_effort"], "none");
+        assert!(off.get("reasoning_budget_tokens").is_none());
     }
 
     #[test]
