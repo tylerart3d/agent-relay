@@ -236,8 +236,9 @@ the request carries (`reasoning_effort`, `reasoning.effort`, or
 (`routing.clients.<client>.reasoning_effort`, set in the harness menu or with
 `agentrelayctl inference`); the profile's `default_effort`. That effort is then
 mapped to the nearest level in the profile's `efforts`, ties going up, so a
-harness menu with only Low/Medium/High reaches every model's top level (High is
-xhigh on Flash Next and high on Strata). Toggle models turn any graded level
+harness menu (Off, Low, Medium, High, Extra high) reaches every model's levels
+(High is xhigh on Flash Next). The Strata adapter sends xhigh as xhigh, which only
+reaches it when the profile lists xhigh, as Qwen4's do. Toggle models turn any graded level
 into on; a model that cannot disable thinking maps off to its lowest level. The
 mapped level replaces the client's effort and the response carries it in
 `x-agentrelay-reasoning`.
@@ -247,7 +248,10 @@ The reasoning-token limit is fixed per mapped level: a profile may list
 otherwise minimal is 512, low 2048, medium 8192, and high 16384 tokens, clipped
 to the profile's `budget_min` and `budget_max`, while xhigh and max are
 unlimited (`-1`, or `0` for Strata) and `on` uses `default_budget`. The limit
-replaces any limit the client sent. Temperature is part of the profile
+replaces any limit the client sent. Qwen4 profiles follow Qwen's model card:
+levels off, low, high and xhigh, default low, and `effort_budgets` of `0`
+(Strata) or `-1` (llama.cpp) at every level, so no level is cut short. A
+request's own `max_tokens` still bounds reasoning plus answer. Temperature is part of the profile
 (`temperature.default`) and replaces any client temperature; older
 `min`/`max`/`step` fields are ignored. Per-model efforts saved by earlier
 versions are no longer read.

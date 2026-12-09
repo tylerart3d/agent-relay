@@ -33,7 +33,7 @@ export function formatBudget(thinking: Thinking, budget: number | null): string 
 }
 
 /** The levels a harness can save; every model maps them to its own. */
-export const HARNESS_EFFORTS: ReasoningEffort[] = ["off", "low", "medium", "high"];
+export const HARNESS_EFFORTS: ReasoningEffort[] = ["off", "low", "medium", "high", "xhigh"];
 
 const RANK: Partial<Record<ReasoningEffort, number>> = {
   minimal: 0,
