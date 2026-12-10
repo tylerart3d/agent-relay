@@ -754,7 +754,14 @@ impl LlamaSwapSupervisor {
                 .models
                 .iter()
                 .any(|m| m.id == model_id && m.is_independent_service());
-        if auto {
+        // A side model's own llama-swap group keeps the chat model loaded, so its
+        // cold start neither checks nor displaces what runs here.
+        let side_model = self
+            .local_host_status()?
+            .models
+            .iter()
+            .any(|m| m.id == model_id && m.is_side_model());
+        if auto && !side_model {
             self.sync_inventory().await?;
             let host = self.local_host_status()?;
             // /v1/models can still say "unloaded" while another process starts.
@@ -902,12 +909,14 @@ impl LlamaSwapSupervisor {
             .find(|p| p.id == model_id)
             .ok_or("Unknown model")?;
         let background = self.background_models()?;
+        // A side model never displaces anything, so it reclaims nothing either.
         let is_background = background.iter().any(|m| m == model_id);
+        let displaces = !is_background && !profile.is_side_model();
         let displaced = host
             .loaded_model_id
             .as_ref()
             .filter(|id| *id != model_id && background.contains(id));
-        let _reclaim = if let Some(displaced) = displaced.filter(|_| !is_background) {
+        let _reclaim = if let Some(displaced) = displaced.filter(|_| displaces) {
             let guard = self.admissions.begin_reclaim(model_id, &background)?;
             let drained = tokio::time::timeout(BACKGROUND_DRAIN_TIMEOUT, async {
                 loop {
@@ -959,13 +968,17 @@ impl LlamaSwapSupervisor {
                 busy = busy.max(capacity["busy_slots"].as_u64().unwrap_or(0) as u32);
             }
         }
-        let lease = self.admissions.reserve_classified(
-            model_id,
-            slots,
-            busy,
-            is_background,
-            !background.is_empty(),
-        )?;
+        let lease = if profile.is_side_model() {
+            self.admissions.reserve_side(model_id, slots, busy)?
+        } else {
+            self.admissions.reserve_classified(
+                model_id,
+                slots,
+                busy,
+                is_background,
+                !background.is_empty(),
+            )?
+        };
         if _reclaim.is_some() {
             tokio::time::timeout(Duration::from_secs(120), self.prepare_auto(model_id, "v1/chat/completions"))
                 .await.map_err(|_| "capacity_busy: interactive model preparation timed out; retry after it becomes ready".to_owned())??;

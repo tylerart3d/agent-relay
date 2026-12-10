@@ -41,16 +41,23 @@ granite-docling-v2-2b-8bit:
     runtime: mlx
     kind: text
     capabilities: [chat, vision_input]
-    priority: background
+    resource_pool: documents
     context_length: 131072
     context_slots: 8
     inference_controls:
       temperature: { min: 0.0, max: 1.0, step: 0.05, default: 0.0 }
+groups:
+  documents:
+    swap: false
+    exclusive: false
+    persistent: true
+    members: [granite-docling-v2-2b-8bit]
 ```
 
-`priority: background` keeps the machine's chat model first: Docling never
-replaces it, and a foreground request reclaims the machine after the usual
-90-second drain (Relay 2.12.0 or later for non-llama.cpp background profiles).
+`resource_pool: documents` with its own persistent, non-exclusive group makes it a
+side model (Relay 2.15.0, `docs/auto-routing.md`): it stays loaded beside the
+machine's chat model, and neither waits for nor displaces the other. Check that
+the machine has memory for both.
 
 ## Client list
 

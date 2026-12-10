@@ -301,6 +301,28 @@ background work as of 2.9.1. Before that, background requests routed through an
 Auto list were refused until the foreground model unloaded on its TTL, because
 the 3-minute starvation release only starts when a request reaches the host.
 
+## Side models (routing version 7, 2.15.0)
+
+A text model in its own named resource pool, such as a document reader in
+`resource_pool: documents`, is a **side model**: it stays loaded beside the
+machine's chat model instead of taking turns with it. Its llama-swap group must be
+`swap: false`, `exclusive: false` and `persistent: true`, so loading either model
+never unloads the other. The default pool never qualifies, and the `cpu`,
+`embeddings` and `speech` pools keep their own rules.
+
+- Auto routes to a side model whatever chat model is loaded or busy; nothing is
+  reclaimed or drained for it, and it never ends a lend or a hold.
+- Its reservations count only against its own `context_slots`. Chat reservations,
+  reclaims and the idle-foreground release ignore its work, and it ignores theirs.
+- It is never a Manual selection, a background reclaim target, or the host's
+  reported `loaded_model_id` while a chat model is loaded.
+- Peers below routing version 7 are skipped for side models.
+
+Check memory first: on the M1 Max (64 GB), Qwen4 35B-A3B (34 GB) beside Granite
+Docling (3 GB idle, about 9 GB with 8 pages in flight) peaked at 44 GB wired with
+no swap, and the bot's warm first token went from 1.3 s to 3-3.7 s while Docling
+read pages.
+
 ## Holds and model-guarded unload (2.10.0)
 
 A **hold** keeps a loaded model resident while another job uses the other
