@@ -1798,9 +1798,12 @@ async fn proxy_target_request(
         Some(query) => format!("v1/{}?{query}", request.path),
         None => format!("v1/{}", request.path),
     };
+    // Independent services are untracked, except an Auto side model, whose
+    // reservation must be claimed so its slots free up.
     let slot = if state.fleet.is_local_host(&host_id)
         && is_generation_path(&request.path)
-        && !profile.is_independent_service()
+        && (!profile.is_independent_service()
+            || (profile.is_side_model() && request.reservation.is_some()))
     {
         if let Some(reservation) = &request.reservation {
             match state

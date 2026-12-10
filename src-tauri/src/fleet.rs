@@ -19,8 +19,10 @@ use crate::{
 pub const PEER_LOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const PEER_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Peer protocol level: 3 slot reservations, 4 background reclaim, 5 holds and
-/// model-guarded unload.
-pub const ROUTING_VERSION: u8 = 6;
+/// model-guarded unload, 6 lends, 7 side models beside the chat model.
+pub const ROUTING_VERSION: u8 = 7;
+/// First protocol level that loads a side model without displacing the chat model.
+pub const SIDE_MODEL_ROUTING_VERSION: u8 = 7;
 /// Peers below this level ignore holds and the unload model guard.
 pub const HOLD_ROUTING_VERSION: u8 = 5;
 /// First protocol level that understands lends.

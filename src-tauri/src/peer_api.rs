@@ -273,12 +273,13 @@ async fn proxy_request(
     let Some(model) = payload.get("model").and_then(serde_json::Value::as_str) else {
         return (StatusCode::BAD_REQUEST, "Missing model").into_response();
     };
-    let cpu_embedding = state
-        .fleet
-        .local_peer_status()
-        .models
-        .iter()
-        .any(|p| p.id == model && p.is_independent_service());
+    // Independent services are untracked, except an Auto side model, whose
+    // reservation must be claimed so its slots free up.
+    let reserved = headers.contains_key("x-agentrelay-reservation");
+    let cpu_embedding =
+        state.fleet.local_peer_status().models.iter().any(|p| {
+            p.id == model && p.is_independent_service() && !(p.is_side_model() && reserved)
+        });
     let slot = if observes_generation && !cpu_embedding {
         match headers.get("x-agentrelay-reservation") {
             Some(token) => match token

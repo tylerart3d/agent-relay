@@ -501,6 +501,19 @@ fn candidate_rank(
         ));
     }
     let short_of = (context < needs.context).then_some(context);
+    // A side model loads beside whatever chat model the host runs; it neither
+    // waits for nor displaces it. Its own slots are checked when reserved.
+    if model.is_side_model() {
+        if host.routing_version < crate::fleet::SIDE_MODEL_ROUTING_VERSION {
+            return Err("machine needs an Agent Relay update to run a side model".into());
+        }
+        let tier = if host.loaded_model_id.as_deref() == Some(model_id) {
+            1
+        } else {
+            2
+        };
+        return Ok(Rank { tier, short_of });
+    }
     let loaded = host.loaded_model_id.as_deref() == Some(model_id);
     let background_only = host.loaded_model_id.as_deref().is_some_and(|id| {
         host.models
@@ -1039,6 +1052,40 @@ mod tests {
         // Requests in flight always block, whatever the flag says.
         snapshot.hosts[0].active_requests = 1;
         assert!(candidates(&config, "hermes", &snapshot, &needs, None).is_empty());
+    }
+
+    #[test]
+    fn a_side_model_is_routed_beside_a_busy_chat_model() {
+        let (mut config, mut snapshot, mut needs) = fixture();
+        snapshot.hosts.retain(|h| h.id == "desktop");
+        let desktop = &mut snapshot.hosts[0];
+        desktop.connection = ConnectionState::Online;
+        desktop.routing_version = crate::fleet::SIDE_MODEL_ROUTING_VERSION;
+        let docling: crate::domain::ModelProfile = serde_json::from_value(serde_json::json!({
+            "id":"docling", "display_name":"Docling", "runtime":"mlx", "context_length":131072,
+            "capabilities":["chat","vision_input"], "resource_pool":"documents",
+            "priority":"background", "parallel_slots":8
+        }))
+        .unwrap();
+        desktop.models.push(docling);
+        // The user's chat model is loaded and busy: a default-pool model would wait.
+        desktop.loaded_model_id = Some("qwen".into());
+        desktop.active_requests = 2;
+        config.models = vec![ApprovedModel {
+            model: "desktop/docling".into(),
+            tools: false,
+        }];
+        needs.tools = false;
+        needs.vision = true;
+        assert_eq!(
+            candidates(&config, "recall_docling", &snapshot, &needs, None),
+            ["desktop/docling"]
+        );
+        // A side model is never a background reclaim candidate.
+        assert!(!snapshot.hosts[0].models[1].is_manual_chat_model());
+        // A peer that predates side models would displace the chat model.
+        snapshot.hosts[0].routing_version = 6;
+        assert!(candidates(&config, "recall_docling", &snapshot, &needs, None).is_empty());
     }
 
     fn manual_fixture() -> FleetSnapshot {

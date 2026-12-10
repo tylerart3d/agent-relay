@@ -372,6 +372,22 @@ impl ModelProfile {
     pub fn is_independent_service(&self) -> bool {
         self.is_independent_embedding_service()
             || (self.is_worker_service() && !matches!(self.resource_pool.as_str(), "" | "default"))
+            || self.is_side_model()
+    }
+
+    /// A text model in its own resource pool (for example a document reader in
+    /// `documents`) whose non-exclusive, persistent llama-swap group lets it stay
+    /// loaded beside the host's chat model. Neither displaces the other; Auto
+    /// still routes to it. Explicit opt-in: the default pool never qualifies, and
+    /// the embedding and speech pools keep their own rules.
+    pub fn is_side_model(&self) -> bool {
+        self.kind == WorkloadKind::Text
+            && (self.capabilities.contains(&ProfileCapability::Chat)
+                || self.capabilities.contains(&ProfileCapability::Completions))
+            && !matches!(
+                self.resource_pool.as_str(),
+                "" | "default" | "cpu" | "embeddings" | "speech"
+            )
     }
 
     /// A foreground chat model a Manual harness can use as a machine's selection.
@@ -744,6 +760,13 @@ mod tests {
         text.capabilities = vec![ProfileCapability::Chat];
         text.resource_pool = "speech".into();
         assert!(!text.is_independent_service());
+        // A chat model in its own named pool (a document reader) runs beside
+        // the chat model, and is never a Manual chat selection.
+        text.resource_pool = "documents".into();
+        assert!(text.is_side_model() && text.is_independent_service());
+        assert!(!text.is_manual_chat_model());
+        text.resource_pool = "default".into();
+        assert!(!text.is_side_model());
     }
 
     #[test]

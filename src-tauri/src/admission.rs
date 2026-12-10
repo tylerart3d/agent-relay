@@ -115,6 +115,8 @@ impl AdmissionState {
 
 struct Entry {
     model: String,
+    /// A side model's work runs beside the chat model and never blocks it.
+    side: bool,
     interactive: bool,
     cancel: tokio::sync::watch::Sender<bool>,
     expires: Option<Instant>,
@@ -167,11 +169,14 @@ impl Admissions {
         let entries = &mut state.entries;
         let now = Instant::now();
         entries.retain(|_, e| e.expires.is_none_or(|t| t > now));
-        if entries.values().any(|e| e.model != model) {
+        if entries.values().any(|e| e.model != model && !e.side) {
             return Err("capacity_busy: another model has reserved work".into());
         }
-        let active = entries.values().filter(|e| e.expires.is_none()).count() as u32;
-        let pending = entries.len() as u32 - active;
+        let active = entries
+            .values()
+            .filter(|e| !e.side && e.expires.is_none())
+            .count() as u32;
+        let pending = entries.values().filter(|e| !e.side).count() as u32 - active;
         if active.max(observed).saturating_add(pending) >= slots.max(1) {
             return Err("capacity_busy: all model slots are occupied or reserved".into());
         }
@@ -188,9 +193,51 @@ impl Admissions {
             token.clone(),
             Entry {
                 model: model.into(),
+                side: false,
                 interactive: enabled && !background,
                 cancel,
                 expires: Some(now + Duration::from_secs(630)),
+            },
+        );
+        Ok(SlotLease {
+            pool: self.clone(),
+            token,
+            release: true,
+            cancelled,
+        })
+    }
+
+    /// Reserve a slot on a side model: only its own work counts against its
+    /// slots, and the chat model's work, reclaims and holds never block it.
+    pub(crate) fn reserve_side(
+        self: &Arc<Self>,
+        model: &str,
+        slots: u32,
+        observed: u32,
+    ) -> Result<SlotLease, String> {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        let mine = |e: &&Entry| e.side && e.model == model;
+        let active = state
+            .entries
+            .values()
+            .filter(mine)
+            .filter(|e| e.expires.is_none())
+            .count() as u32;
+        let pending = state.entries.values().filter(mine).count() as u32 - active;
+        if active.max(observed).saturating_add(pending) >= slots.max(1) {
+            return Err("capacity_busy: all model slots are occupied or reserved".into());
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        state.entries.insert(
+            token.clone(),
+            Entry {
+                model: model.into(),
+                side: true,
+                interactive: false,
+                cancel,
+                expires: Some(Instant::now() + Duration::from_secs(630)),
             },
         );
         Ok(SlotLease {
@@ -241,6 +288,7 @@ impl Admissions {
             token.clone(),
             Entry {
                 model: model.into(),
+                side: false,
                 interactive: policy_enabled && !background,
                 cancel,
                 expires: None,
@@ -272,7 +320,7 @@ impl Admissions {
             || state
                 .entries
                 .values()
-                .any(|e| e.model != model && !background.contains(&e.model))
+                .any(|e| e.model != model && !e.side && !background.contains(&e.model))
         {
             return Err("capacity_busy: cannot reclaim interactive work".into());
         }
@@ -522,7 +570,7 @@ impl Admissions {
     pub(crate) fn is_idle(&self) -> bool {
         let mut state = self.0.lock().expect("admissions poisoned");
         state.prune();
-        state.entries.is_empty() && state.reclaims.is_empty()
+        state.entries.values().all(|e| e.side) && state.reclaims.is_empty()
     }
 
     pub(crate) fn mark_active(&self) {
@@ -822,6 +870,39 @@ mod reclaim_tests {
         drop(chat);
         // Residency protection belongs to the lifecycle gate, not a timer here.
         assert!(pool.track_checked("ocr", true, true).is_ok());
+    }
+    #[test]
+    fn side_model_work_and_chat_work_never_block_each_other() {
+        let pool = Arc::new(Admissions::default());
+        // Eight pages fill the side model's eight slots.
+        let pages: Vec<_> = (0..8)
+            .map(|_| pool.reserve_side("docling", 8, 0).unwrap().into_ticket())
+            .map(|ticket| pool.claim(&ticket, "docling").unwrap())
+            .collect();
+        assert!(
+            pool.reserve_side("docling", 8, 0).is_err(),
+            "its own slots are full"
+        );
+        // The chat model still reserves, reclaims and counts as idle beside them.
+        let chat = pool.reserve_classified("chat", 2, 0, false, true).unwrap();
+        assert!(pool.reserve_classified("chat", 2, 0, false, true).is_ok());
+        drop(chat);
+        // A reclaim for the chat model is not blocked by the running pages...
+        let reclaim = pool.begin_reclaim("chat", &["ocr".to_owned()]).unwrap();
+        // ...and does not stop new side-model work once a slot frees.
+        drop(pages);
+        assert!(pool.reserve_side("docling", 8, 0).is_ok());
+        drop(reclaim);
+    }
+    #[test]
+    fn idle_ignores_side_model_work() {
+        let pool = Arc::new(Admissions::default());
+        let page = pool.reserve_side("docling", 8, 0).unwrap();
+        assert!(pool.is_idle());
+        drop(page);
+        let chat = pool.reserve_classified("chat", 1, 0, false, false).unwrap();
+        assert!(!pool.is_idle());
+        drop(chat);
     }
     #[test]
     fn cancellation_removes_intent_without_starting_a_cooldown() {
