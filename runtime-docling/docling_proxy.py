@@ -113,6 +113,8 @@ def read_head(connection: socket.socket) -> tuple[bytes, bytes]:
 class Proxy(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    # socketserver's default backlog of 5 reset some of 8 pages sent at once.
+    request_queue_size = 64
 
     def __init__(self, port: int, upstream: tuple[str, int]) -> None:
         self.upstream = upstream
