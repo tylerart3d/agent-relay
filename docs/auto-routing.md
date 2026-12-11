@@ -317,6 +317,8 @@ never unloads the other. The default pool never qualifies, and the `cpu`,
 - It is never a Manual selection, a background reclaim target, or the host's
   reported `loaded_model_id` while a chat model is loaded.
 - Peers below routing version 7 are skipped for side models.
+- Host status lists every running model in `loaded_models` (2.17.0), so the tray
+  shows a side model next to the chat model.
 
 Check memory first: on the M1 Max (64 GB), Qwen4 35B-A3B (34 GB) beside Granite
 Docling (3 GB idle, about 9 GB with 8 pages in flight) peaked at 44 GB wired with
