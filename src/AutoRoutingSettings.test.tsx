@@ -6,9 +6,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AutoRoutingSettings } from "./AutoRoutingSettings";
 import type { RoutingConfig } from "./routing";
 import { testFleet } from "./uiTestFixtures";
-const tauri = vi.hoisted(() => ({ invoke: vi.fn(), emit: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
-vi.mock("@tauri-apps/api/event", () => ({ emit: tauri.emit, listen: vi.fn() }));
 afterEach(cleanup);
 
 // Mirrors useRouting: a successful save becomes the new saved routing.
@@ -141,23 +138,8 @@ it("saves a list's request-temperature switch and default", async () => {
   expect(save.mock.lastCall?.[0].clients.recall_text.allow_request_temperature).toBe(true);
 });
 
-it("switches the routing mode without saving client lists", async () => {
-  const save = vi.fn().mockResolvedValue(undefined);
-  tauri.invoke.mockResolvedValue("turbo");
-  const user = userEvent.setup();
-  const routing: RoutingConfig = { models: [], clients: {}, modes: { regular: {}, turbo: {} }, active_mode: "regular" };
-  render(<Harness initial={routing} save={save} />);
-  const select = screen.getByLabelText("Routing mode") as HTMLSelectElement;
-  expect(select.value).toBe("regular");
-  await user.selectOptions(select, "turbo");
-  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("set_routing_mode", { mode: "turbo" }));
-  expect(tauri.emit).toHaveBeenCalledWith("routing-changed");
-  expect(save).not.toHaveBeenCalled();
-  await user.selectOptions(select, "");
-  await waitFor(() => expect(tauri.invoke).toHaveBeenLastCalledWith("set_routing_mode", { mode: null }));
-});
 
-it("hides the mode switch when fleet.json defines no modes", () => {
+it("has no routing mode switch: modes are driven from outside Relay", () => {
   render(<Harness initial={{ models: [], clients: {} }} save={vi.fn()} />);
   expect(screen.queryByLabelText("Routing mode")).toBeNull();
 });

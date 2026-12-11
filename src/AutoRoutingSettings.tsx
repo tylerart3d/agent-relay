@@ -1,5 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
-import { emit } from "@tauri-apps/api/event";
 import { useState } from "react";
 import type { FleetSnapshot } from "./fleet";
 import { defaultPolicy, type ApprovedModel, type RoutingConfig } from "./routing";
@@ -40,21 +38,8 @@ export function AutoRoutingSettings({ fleet, routing, save }: {
     .map((model) => ({ id: `${host.id}/${model.id}`, label: `${host.display_name} · ${model.display_name}` }))) ?? [];
   const available = catalog.filter((m) => !models.some((entry) => entry.model === m.id));
   const reclaimable = routing.reclaimable_models ?? [];
-  const modes = Object.keys(routing.modes ?? {});
-  const switchMode = async (mode: string) => {
-    setBusy(true);
-    try {
-      await invoke("set_routing_mode", { mode: mode || null });
-      await emit("routing-changed");
-      setMessage(mode ? `Routing mode: ${mode}` : "Routing mode off");
-    } catch (e) { setMessage(String(e)); } finally { setBusy(false); }
-  };
   return <section className="auto-routing-settings" aria-label="Auto routing settings">
     <p>Use approved loaded models first. Cold starts use idle machines, or drain explicitly reclaimable background models. Auto avoids Windows machines busy with other GPU apps. Switching never interrupts a reply. Changes save immediately.</p>
-    {modes.length > 0 && <label>Routing mode<select aria-label="Routing mode" disabled={busy} value={routing.active_mode ?? ""} onChange={(e) => void switchMode(e.target.value)}>
-      <option value="">Off (each list as set below)</option>
-      {modes.map((mode) => <option key={mode} value={mode}>{mode[0].toUpperCase() + mode.slice(1).replace(/_/g, " ")}</option>)}
-    </select></label>}
     <label>Routing policy<select aria-label="Routing policy" value={scope} onChange={(e) => setScope(e.target.value)}>
       <option value="shared">Shared approved models</option>
       {routingClients(routing).map((id) => <option key={id} value={id}>{id.replace(/_/g, " ")}{id === "opencode" ? " (GUI + CLI)" : ""}{builtInClients.includes(id) ? "" : " (fleet.json)"}</option>)}

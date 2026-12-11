@@ -108,6 +108,10 @@ pub async fn serve(
     let app = Router::new()
         .route("/api/v1/status", get(fleet_status))
         .route("/api/v1/routing/waiting", get(routing_waiting))
+        .route(
+            "/api/v1/routing/mode",
+            get(routing_mode).put(set_routing_mode),
+        )
         .route("/api/v1/routing/decisions", get(routing_decisions))
         .route(
             "/api/v1/models/{model_id}/capacity",
@@ -254,6 +258,48 @@ async fn routing_waiting(
     State(state): State<ProxyState>,
 ) -> Json<std::collections::HashMap<String, u32>> {
     Json(state.fleet.routing_waiting.snapshot())
+}
+
+/// The routing mode and the names `fleet.json` defines. Loopback only, for a
+/// tool beside Relay (such as a recall UI) that decides which mode to use.
+async fn routing_mode(State(state): State<ProxyState>) -> Response {
+    match state.fleet.routing_config() {
+        Ok(routing) => Json(serde_json::json!({
+            "active_mode": routing.active_mode,
+            "modes": routing.modes.keys().collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(error) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_unreadable",
+            error,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoutingModeRequest {
+    /// A mode name, or null for each client's own list.
+    mode: Option<String>,
+}
+
+/// Switch the routing mode; the next request uses it and nothing restarts.
+async fn set_routing_mode(
+    State(state): State<ProxyState>,
+    Json(request): Json<RoutingModeRequest>,
+) -> Response {
+    let config_path = state.fleet.snapshot().config_path;
+    let Some(directory) = std::path::Path::new(&config_path).parent() else {
+        return openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_unreadable",
+            "no config directory",
+        );
+    };
+    match crate::config::set_routing_mode(directory, request.mode.as_deref()) {
+        Ok(active) => Json(serde_json::json!({ "active_mode": active })).into_response(),
+        Err(error) => openai_error(StatusCode::BAD_REQUEST, "invalid_mode", error),
+    }
 }
 
 /// Fleet snapshot plus `routes`: each Auto client's last routed `host/model`.
@@ -3576,6 +3622,16 @@ mod tests {
         let unload: FleetUnloadModelsRequest =
             serde_json::from_value(serde_json::json!({"host_id": "m1-pro"})).unwrap();
         assert!(unload.model.is_none() && !unload.force);
+    }
+
+    #[test]
+    fn routing_mode_requests_name_a_mode_or_clear_it() {
+        let set: RoutingModeRequest =
+            serde_json::from_value(serde_json::json!({"mode": "turbo"})).unwrap();
+        assert_eq!(set.mode.as_deref(), Some("turbo"));
+        let clear: RoutingModeRequest =
+            serde_json::from_value(serde_json::json!({"mode": null})).unwrap();
+        assert!(clear.mode.is_none());
     }
 
     #[test]

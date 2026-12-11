@@ -79,14 +79,6 @@ fn get_routing_waiting(
 }
 
 #[tauri::command]
-fn set_routing_mode(app: tauri::AppHandle, mode: Option<String>) -> Result<Option<String>, String> {
-    config::set_routing_mode(
-        &app.path().app_config_dir().map_err(|e| e.to_string())?,
-        mode.as_deref(),
-    )
-}
-
-#[tauri::command]
 fn set_routing_config(
     app: tauri::AppHandle,
     routing: routing::RoutingConfig,
@@ -1344,7 +1336,6 @@ pub fn run() {
             get_fleet_snapshot,
             get_routing_config,
             set_routing_config,
-            set_routing_mode,
             get_route_choices,
             get_routing_waiting,
             set_host_availability,
