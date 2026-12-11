@@ -21,6 +21,7 @@ import type {
 } from "./fleet";
 import { measureMenuHeight } from "./menuSizing";
 import { useNotice } from "./notices";
+import { qualifiedName } from "./trayText";
 import { getModelOptionState, machineModel, manualSharers } from "./modelMenuState";
 import { HARNESS_EFFORTS, effortBudget, effortLabel, formatBudget, resolveEffort } from "./inference";
 
@@ -103,7 +104,7 @@ const CONNECTOR_DETAILS: Record<
     command: "connect_openbot_model",
     stateKey: "openbot",
     capability: "chat",
-    subtitle: "Configure OpenBot with http://127.0.0.1:38475/clients/openbot/v1 and model agentrelay (no API key)",
+    subtitle: "Choose where OpenBot's requests are answered",
   },
   codex: {
     name: "Codex",
@@ -649,11 +650,15 @@ export function ModelMenu() {
     const requested = harnessEffort ?? thinking?.default_effort ?? null;
     const effort = thinking && requested ? resolveEffort(thinking, requested) : requested;
     const temperature = selectedProfile?.inference_controls.temperature?.default;
+    // Auto's machines in the order it tries them, by name.
+    const autoOrder = [...new Set((policy.models ?? autoRouting.routing.models).map((entry) => entry.model.split("/")[0]))]
+      .map((id) => fleet?.hosts.find((h) => h.id === id)?.display_name ?? id);
+    const tries = autoOrder.length ? `Tries ${autoOrder.join(", then ")}` : "No approved models yet";
     const autoStatus = autoRouting.waiting[routingClient]
       ? `Waiting for a free model · ${autoRouting.waiting[routingClient]} queued`
       : autoRouting.choices[routingClient]
-        ? `Last assigned: ${autoRouting.choices[routingClient]}`
-        : "Model chosen when the next request arrives";
+        ? `${tries} · last ${qualifiedName(fleet, autoRouting.choices[routingClient])}`
+        : tries;
     const verb = launches ? "Launch" : routeClient ? "Route" : "Connect";
     const draftHost = selectedModel
       ? fleet?.hosts.find((candidate) => selectedModel.startsWith(`${candidate.id}/`)) ?? null
@@ -698,7 +703,7 @@ export function ModelMenu() {
             <span>
               <strong>Auto</strong>
               <small className="model-meta">
-                <span>{auto ? autoStatus : "Approved models from Settings → Auto routing"}</span>
+                <span>{auto ? autoStatus : "Picks the first free machine in its list"}</span>
               </small>
             </span>
             {showAuto && <span className="model-state connected">{launches ? "Selected" : "On"}</span>}

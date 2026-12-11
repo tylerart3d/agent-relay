@@ -1789,6 +1789,12 @@ impl LlamaSwapSupervisor {
             .map_err(|error| format!("invalid llama-swap model listing: {error}"))?;
 
         let loaded_model_id = loaded_model_id(&models.data);
+        let loaded_models: Vec<String> = models
+            .data
+            .iter()
+            .filter(|model| model.status.value == "loaded")
+            .map(|model| model.id.clone())
+            .collect();
         let profiles = models
             .data
             .into_iter()
@@ -1828,6 +1834,7 @@ impl LlamaSwapSupervisor {
             loaded_model_id,
             self.active_count(),
         );
+        self.fleet.set_local_loaded_models(loaded_models);
         Ok(())
     }
 
@@ -2061,6 +2068,7 @@ impl LlamaSwapSupervisor {
             .unwrap_or_default();
         self.fleet
             .update_local_runtime(self.status(), profiles, None, 0);
+        self.fleet.set_local_loaded_models(Vec::new());
     }
 
     fn set_status(&self, state: LlamaSwapState, pid: Option<u32>, error: Option<String>) {

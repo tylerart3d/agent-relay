@@ -950,6 +950,7 @@ mod tests {
                 inference_controls: Default::default(),
             }],
             loaded_model_id: None,
+            loaded_models: Vec::new(),
             selected_model_id: None,
             active_requests: 0,
             memory_used_bytes: None,

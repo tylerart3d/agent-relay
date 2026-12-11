@@ -73,6 +73,8 @@ export interface HostStatus {
   connection: ConnectionState;
   models: ModelProfile[];
   loaded_model_id: string | null;
+  /** Every model running here, side models included (2.17.0 and later). */
+  loaded_models?: string[];
   /** The machine's manual-mode model; it survives idle unloads. */
   selected_model_id?: string | null;
   active_requests: number;

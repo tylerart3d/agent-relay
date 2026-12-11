@@ -698,6 +698,9 @@ impl FleetService {
             hardware: local.map(|host| host.hardware.clone()),
             models: local.map(|host| host.models.clone()).unwrap_or_default(),
             loaded_model_id: local.and_then(|host| host.loaded_model_id.clone()),
+            loaded_models: local
+                .map(|host| host.loaded_models.clone())
+                .unwrap_or_default(),
             selected_model_id: local.and_then(|host| host.selected_model_id.clone()),
             active_requests: local.map(|host| host.active_requests).unwrap_or_default(),
             memory_used_bytes: local.and_then(|host| host.memory_used_bytes),
@@ -750,6 +753,19 @@ impl FleetService {
                 .lock()
                 .expect("throughput history poisoned")
                 .remove(self.local_host_id());
+        }
+    }
+
+    /// Every model llama-swap reports as loaded here, side models included.
+    pub fn set_local_loaded_models(&self, loaded: Vec<String>) {
+        let mut snapshot = self.snapshot.write().expect("fleet snapshot poisoned");
+        let local_host_id = snapshot.local_host_id.clone();
+        if let Some(local) = snapshot
+            .hosts
+            .iter_mut()
+            .find(|host| host.id == local_host_id)
+        {
+            local.loaded_models = loaded;
         }
     }
 
@@ -1149,6 +1165,7 @@ fn initial_host_status(host: &HostConfig, local_host_id: &str) -> HostStatus {
         },
         models: Vec::new(),
         loaded_model_id: None,
+        loaded_models: Vec::new(),
         selected_model_id: None,
         active_requests: 0,
         memory_used_bytes: None,
@@ -1177,6 +1194,7 @@ fn online_status(host: &HostConfig, peer: PeerStatusResponse) -> HostStatus {
         connection: ConnectionState::Online,
         models: peer.models,
         loaded_model_id: peer.loaded_model_id,
+        loaded_models: peer.loaded_models,
         selected_model_id: peer.selected_model_id,
         active_requests: peer.active_requests,
         memory_used_bytes: peer.memory_used_bytes,
