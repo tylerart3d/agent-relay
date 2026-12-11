@@ -39,11 +39,6 @@ pub(crate) enum Request {
         client: String,
         directory: String,
     },
-    /// Read the routing mode, or switch it (`mode: "off"` uses each client's own list).
-    Mode {
-        #[serde(default)]
-        mode: Option<String>,
-    },
     Service {
         operation: ServiceOperation,
         #[serde(default)]
@@ -96,21 +91,6 @@ pub(crate) async fn execute(app: tauri::AppHandle, request: Request) -> Result<V
                 &client,
                 effort,
             ))
-        }
-        Request::Mode { mode } => {
-            let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-            let active = match mode.as_deref() {
-                None => {
-                    let routing = config::read_config(&dir.join(config::CONFIG_FILE_NAME))?.routing;
-                    return Ok(json!({
-                        "active_mode": routing.active_mode,
-                        "modes": routing.modes.keys().collect::<Vec<_>>(),
-                    }));
-                }
-                Some("off") => config::set_routing_mode(&dir, None)?,
-                Some(name) => config::set_routing_mode(&dir, Some(name))?,
-            };
-            Ok(json!({"active_mode": active}))
         }
         Request::Launch { client, directory } => value(launch_cli(
             client,

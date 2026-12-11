@@ -354,7 +354,7 @@ pub(crate) fn set_client_reasoning_effort(
     if !config.routing.knows_client(client) {
         return Err(format!("Unknown routing client: {client}"));
     }
-    let mut policy = config.routing.base_policy(client);
+    let mut policy = config.routing.policy(client);
     policy.reasoning_effort = effort;
     config
         .routing
@@ -589,31 +589,9 @@ pub(crate) fn set_routing(
     let _guard = lock_config_updates()?;
     let path = config_dir.join(CONFIG_FILE_NAME);
     let mut config = read_config(&path)?;
-    let mut routing = routing;
-    // Modes are defined in fleet.json and switched only with `set_routing_mode`,
-    // so a settings save (possibly from a stale copy) never changes them.
-    routing.modes = std::mem::take(&mut config.routing.modes);
-    routing.active_mode = config.routing.active_mode.take();
-    routing.validate()?;
     config.routing = routing;
     config.schema_version = 2;
     write_config(&path, &config)
-}
-
-/// Switch the routing mode (`None` uses each client's own list). It applies to
-/// the next request; nothing is restarted.
-pub(crate) fn set_routing_mode(
-    config_dir: &Path,
-    mode: Option<&str>,
-) -> Result<Option<String>, String> {
-    let _guard = lock_config_updates()?;
-    let path = config_dir.join(CONFIG_FILE_NAME);
-    let mut config = read_config(&path)?;
-    config.routing.active_mode = mode.map(str::to_owned);
-    config.routing.validate()?;
-    config.schema_version = 2;
-    write_config(&path, &config)?;
-    Ok(config.routing.active_mode)
 }
 
 /// Record this machine's manual-mode model; unchanged values are not rewritten.
@@ -906,38 +884,6 @@ mod tests {
                 .unwrap()
                 .available
         );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn routing_modes_survive_settings_saves_and_switch_by_name() {
-        let directory = std::env::temp_dir().join(format!("relay-modes-{}", uuid::Uuid::new_v4()));
-        // Modes are written in fleet.json by hand.
-        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
-        config
-            .routing
-            .modes
-            .insert("regular".into(), Default::default());
-        config
-            .routing
-            .modes
-            .insert("turbo".into(), Default::default());
-        write_config(&directory.join(CONFIG_FILE_NAME), &config).unwrap();
-        assert_eq!(
-            set_routing_mode(&directory, Some("turbo"))
-                .unwrap()
-                .as_deref(),
-            Some("turbo")
-        );
-        assert!(set_routing_mode(&directory, Some("warp")).is_err());
-        // The settings screen sends client lists only; modes and the choice stay.
-        set_routing(&directory, crate::routing::RoutingConfig::default()).unwrap();
-        let saved = read_config(&directory.join(CONFIG_FILE_NAME))
-            .unwrap()
-            .routing;
-        assert_eq!(saved.modes.len(), 2);
-        assert_eq!(saved.active_mode.as_deref(), Some("turbo"));
-        assert_eq!(set_routing_mode(&directory, None).unwrap(), None);
         fs::remove_dir_all(directory).unwrap();
     }
 

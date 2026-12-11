@@ -414,33 +414,3 @@ A host's `kv_cache` in `GET /api/v1/status` maps a profile to its last `save`
 older snapshot may still be restored, covering only part of the prompt. The cache
 adapter writes these words to `~/.agentrelay/kv-cache-outcomes`; they hold no
 prompt content.
-
-## Routing modes (2.16.0)
-
-A machine's `fleet.json` can name routing modes. Each mode gives, per client, the
-approved model list that replaces that client's own list while the mode is
-active; every other client setting (order preference, concurrency, thinking,
-temperature) stays as configured.
-
-```json
-"routing": {
-  "modes": {
-    "regular": {"openbot": [{"model": "m1-pro/qwen4-35b-a3b-ud-q4kxl", "tools": true}]},
-    "turbo":   {"openbot": [{"model": "workstation/Qwen4-35B-A3B-Strata-UD-IQ3_XXS", "tools": true},
-                            {"model": "m1-pro/qwen4-35b-a3b-ud-q4kxl", "tools": true}]}
-  },
-  "active_mode": "turbo"
-}
-```
-
-- Relay has no mode switch of its own: which mode to use is decided by the tool
-  beside it (for example a recall UI). Switch on loopback with
-  `PUT http://127.0.0.1:38475/api/v1/routing/mode {"mode": "turbo"}` (`null` uses
-  each client's own list; `GET` returns `active_mode` and the defined `modes`), or
-  with `agentrelayctl mode turbo` (`mode` alone reads it, `mode off` clears it).
-  The next request uses it; nothing restarts and no running reply is touched.
-- Modes are edited in `fleet.json` only; saving settings never changes them or the
-  active mode. At most 8 modes, named like clients; a list may name only known
-  clients and must hold unique `host/model` entries.
-- The usual fallbacks still apply inside a mode: an offline machine, or a Windows
-  GPU busy with another application, is skipped for the next model in the list.

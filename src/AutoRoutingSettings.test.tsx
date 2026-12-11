@@ -137,9 +137,3 @@ it("saves a list's request-temperature switch and default", async () => {
   await waitFor(() => expect(save.mock.lastCall?.[0].clients.recall_text.temperature).toBe(0.2));
   expect(save.mock.lastCall?.[0].clients.recall_text.allow_request_temperature).toBe(true);
 });
-
-
-it("has no routing mode switch: modes are driven from outside Relay", () => {
-  render(<Harness initial={{ models: [], clients: {} }} save={vi.fn()} />);
-  expect(screen.queryByLabelText("Routing mode")).toBeNull();
-});
