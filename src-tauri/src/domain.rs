@@ -514,6 +514,9 @@ pub struct HostStatus {
     pub connection: ConnectionState,
     pub models: Vec<ModelProfile>,
     pub loaded_model_id: Option<String>,
+    /// Every model running here, side models included (`loaded_model_id` is the main one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_models: Vec<String>,
     /// The machine's manual-mode model: the last chat model the user loaded on it.
     /// Survives idle unloads; Manual harnesses use it. Auto loads never change it.
     #[serde(default)]
@@ -650,6 +653,8 @@ pub struct PeerStatusResponse {
     pub hardware: Option<String>,
     pub models: Vec<ModelProfile>,
     pub loaded_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_models: Vec<String>,
     #[serde(default)]
     pub selected_model_id: Option<String>,
     #[serde(default)]

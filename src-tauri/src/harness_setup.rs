@@ -305,6 +305,7 @@ mod tests {
             hardware: "test".into(),
             connection: ConnectionState::Online,
             loaded_model_id: Some("qwen".into()),
+            loaded_models: Vec::new(),
             selected_model_id: None,
             models: vec![ModelProfile {
                 priority: Default::default(),

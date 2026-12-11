@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { testFleet, testSettings } from "./uiTestFixtures";
+import { testFleet, testModel, testSettings } from "./uiTestFixtures";
 
 
 const testHarnessStatuses = [
@@ -43,6 +43,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { hostSummary, TrayMenu } from "./TrayMenu";
+import { fleetHealth } from "./trayText";
 
 it("shows automatic GPU avoidance without flipping the operator switch", async () => {
   const previous = tauri.invoke.getMockImplementation()!;
@@ -57,7 +58,7 @@ it("shows automatic GPU avoidance without flipping the operator switch", async (
     return previous(command, args);
   });
   render(<TrayMenu />);
-  expect(await screen.findByText("GPU busy · Auto uses another machine")).toBeTruthy();
+  expect(await screen.findByText("GPU busy with another app · Auto uses other machines")).toBeTruthy();
   expect(screen.getByRole("switch", {name:"WORKSTATION available for new work"}).getAttribute("aria-checked")).toBe("true");
   expect(tauri.invoke.mock.calls.some(([command]) => command === "set_host_availability")).toBe(false);
 });
@@ -281,7 +282,7 @@ describe("TrayMenu controls", () => {
   it("opens every host and connector submenu with the current tray epoch", async () => {
     const user = userEvent.setup();
     render(<TrayMenu />);
-    expect(await screen.findByText(/Agent Relay - \d+\.\d+\.\d+/)).toBeTruthy();
+    expect(await screen.findByText(/^\d+\.\d+\.\d+$/)).toBeTruthy();
     await screen.findByText("WORKSTATION");
     await waitFor(() => expect(tauri.listeners.has("tray-menu-opened")).toBe(true));
     openTrayMenu(19);
@@ -362,11 +363,43 @@ it("shows a harness's saved thinking level on its chip", async () => {
 });
 
 describe("hostSummary", () => {
-  it("shows a held model with its hold time ahead of the reserved notice", () => {
+  it("names every running model, side models too, and the hold time", () => {
     const host = testFleet().hosts[1];
     const held = { ...host, reclaim: { models: ["ocr"], target: null, active_requests: 0, reserved: true, held_until_ms: Date.now() + 600_000 } };
-    expect(hostSummary(held)).toMatch(new RegExp(`^${host.loaded_model_id} · held until `));
+    const name = host.models.find((m) => m.id === host.loaded_model_id)!.display_name;
+    expect(hostSummary(held)).toMatch(new RegExp(`^${name} · held until `));
+    // Reserved for interactive work is not a state worth showing: the model is.
     const released = { ...held, reclaim: { ...held.reclaim, held_until_ms: undefined } };
-    expect(hostSummary(released)).toBe("Reserved for interactive use");
+    expect(hostSummary(released)).toBe(name);
+    const side = { ...released, models: [...host.models, testModel("docling", "Granite Docling")], loaded_models: [host.loaded_model_id!, "docling"] };
+    expect(hostSummary(side)).toBe(`${name} + Granite Docling`);
+    expect(hostSummary({ ...side, available: false })).toBe("Off for new work");
   });
+});
+
+describe("fleetHealth", () => {
+  it("says All good, names offline machines, or reports Relay itself", () => {
+    const fleet = testFleet();
+    expect(fleetHealth(null, "boom").text).toBe("Relay not responding");
+    const healthy = { ...fleet, hosts: fleet.hosts.map((h) => ({ ...h, connection: "online" as const })) };
+    expect(fleetHealth(healthy, null)).toEqual({ level: "good", text: "All good" });
+    const one = { ...healthy, hosts: healthy.hosts.map((h, i) => (i === 0 ? { ...h, connection: "offline" as const } : h)) };
+    expect(fleetHealth(one, null).text).toBe("1 machine offline");
+  });
+});
+
+it("lists clients defined in fleet.json with where Auto last sent them, by name", async () => {
+  const previous = tauri.invoke.getMockImplementation()!;
+  tauri.invoke.mockImplementation(async (command, args) => {
+    if (command === "get_routing_config") {
+      return { models: [], clients: { recall_docling: { mode: "auto", models: [], minimum_context: 32768 } } };
+    }
+    if (command === "get_route_choices") return { recall_docling: "m1-pro/m1-running" };
+    return previous(command, args);
+  });
+  render(<TrayMenu />);
+  expect(await screen.findByText("recall docling")).toBeTruthy();
+  const host = testFleet().hosts.find((h) => h.id === "m1-pro")!;
+  const model = host.models.find((m) => m.id === "m1-running")!;
+  expect(await screen.findByText(`Auto · ${host.display_name} · ${model.display_name}`)).toBeTruthy();
 });

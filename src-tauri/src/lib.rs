@@ -1427,6 +1427,7 @@ mod orchestration_tests {
                     inference_controls: Default::default(),
                 }],
                 loaded_model_id: Some("ornith".into()),
+                loaded_models: Vec::new(),
                 selected_model_id: None,
                 active_requests: 0,
                 memory_used_bytes: None,

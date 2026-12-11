@@ -385,6 +385,23 @@ describe("ModelMenu controls", () => {
     expect(tauri.invoke).not.toHaveBeenCalledWith("hide_tray_menus");
   });
 
+  it("says in Auto which machines it tries, in order, and where it last went", async () => {
+    const previous = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_routing_config") {
+        return { models: [], clients: { openbot: { mode: "auto", minimum_context: 65536,
+          models: [{ model: "workstation/ws-running", tools: true }, { model: "m1-pro/m1-running", tools: true }] } } };
+      }
+      if (command === "get_route_choices") return { openbot: "m1-pro/m1-running" };
+      return previous(command, args);
+    });
+    render(<ModelMenu />);
+    await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
+    openModelMenu("connector:openbot", 44);
+    expect(await screen.findByText("Choose where OpenBot's requests are answered")).toBeTruthy();
+    expect(await screen.findByText(/^Tries WORKSTATION, then M1 Pro · last M1 Pro · M1 Running$/)).toBeTruthy();
+  });
+
   it("launches Auto in the project folder chosen in the launch menu", async () => {
     const previous = tauri.invoke.getMockImplementation()!;
     let picked: string | null = "/projects/My Game";

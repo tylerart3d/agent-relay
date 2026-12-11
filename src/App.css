@@ -1801,3 +1801,24 @@ body.platform-windows.tray-window {
 .notice-dismiss:hover {
   background: rgba(255, 255, 255, 0.06);
 }
+
+/* Tray clarity (2.17.0): health, version, memory, fleet.json clients, compact routing settings. */
+.tray-version { margin-left: 6px; color: #71808d; font-size: 0.55rem; font-weight: 400; }
+.tray-brand .tray-health { font-size: 0.62rem; }
+.tray-brand .tray-health.good { color: #5dd39e; }
+.tray-brand .tray-health.warning { color: #e3b260; }
+.tray-brand .tray-health.error { color: #df8f8f; }
+.tray-host-copy > span.tray-host-memory { color: #5b6975; font-size: 0.58rem; }
+.tray-chip { max-width: 62%; }
+.tray-config-client .tray-harness-open { cursor: default; }
+.tray-config-client .tray-harness-open:hover { border-color: #34414d; color: #aebac5; background: #151c23; }
+.harness-setup-toggle small { text-transform: none; }
+.tray-settings .auto-routing-settings { gap: 8px; padding: 8px 9px; font-size: 0.6rem; }
+.tray-settings .auto-routing-settings p,
+.tray-settings .auto-routing-settings small { font-size: 0.55rem; }
+.tray-settings .auto-routing-settings select,
+.tray-settings .auto-routing-settings button { font-size: 0.6rem; padding: 4px 6px; }
+.tray-settings .auto-routing-settings fieldset { border: 1px solid #34414d; border-radius: 6px; padding: 6px 8px; font-size: 0.58rem; }
+.tray-settings .auto-routing-settings legend { font-size: 0.6rem; }
+:root[data-resolved-theme="light"] .tray-config-client .tray-harness-open:hover { border-color: inherit; color: inherit; background: inherit; }
+.auto-option .model-meta { text-transform: none; }

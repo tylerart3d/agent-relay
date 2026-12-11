@@ -5,10 +5,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
-import type { ControlOutcome, FleetSnapshot, HarnessStatus, HostStatus } from "./fleet";
+import type { ControlOutcome, FleetSnapshot, HarnessStatus } from "./fleet";
 import { measureMenuHeight } from "./menuSizing";
 import { useNotice } from "./notices";
 import { layoutOffsetTop } from "./modelMenuState";
+import { fleetHealth, hostMemory, hostSummary, qualifiedName } from "./trayText";
 import {
   applyTheme,
   type AppSettings,
@@ -18,29 +19,7 @@ import {
   useAppSettings,
 } from "./settings";
 
-export function hostSummary(host: HostStatus) {
-  if (host.available === false) return host.active_requests ? `Unavailable · finishing ${host.active_requests}` : "Unavailable for new work";
-  if (host.connection === "offline") return "Offline";
-  if (host.gpu_activity?.busy && Date.now() - host.gpu_activity.sampled_at_ms <= 90_000) return "GPU busy · Auto uses another machine";
-  if (host.reclaim?.target) return `Finishing background work · ${host.reclaim.active_requests} requests remaining`;
-  if (host.loaded_model_id && host.reclaim?.held_until_ms) {
-    const until = new Date(host.reclaim.held_until_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    return `${host.loaded_model_id} · held until ${until}`;
-  }
-  if (host.reclaim?.reserved) return "Reserved for interactive use";
-  if (host.loaded_model_id) {
-    const throughput =
-      host.throughput_concurrency > 1 && host.aggregate_tokens_per_second !== null
-        ? `${host.aggregate_tokens_per_second.toFixed(1)} tok/s total`
-        : host.tokens_per_second === null
-          ? ""
-          : `${host.tokens_per_second.toFixed(1)} tok/s`;
-    return `${host.loaded_model_id}${
-      throughput ? ` · ${throughput}` : ""
-    }`;
-  }
-  return "Idle";
-}
+export { hostSummary } from "./trayText";
 
 type CliClient = "opencode_cli" | "hermes_cli" | "codex" | "claude_code" | "pi" | "copilot";
 type RouteClient = "opencode" | "hermes" | "openbot" | "vscode";
@@ -475,15 +454,21 @@ export function TrayMenu() {
         const queued = autoRouting.waiting[routingClient];
         const last = autoRouting.choices[routingClient];
         return withEffort(
-          queued ? `Auto · ${queued} queued` : last ? `Auto · ${last.split("/").pop()}` : "Auto",
+          queued ? `Auto · ${queued} queued` : last ? `Auto · ${qualifiedName(fleet, last)}` : "Auto",
         );
       }
       if (!selectedModel) return "Not set";
-      const name = selectedModel.split("/").pop() ?? selectedModel;
+      const name = qualifiedName(fleet, selectedModel);
       return withEffort(selectedAvailable(selectedModel) ? name : `${name} · not loaded`);
     },
-    [autoRouting.choices, autoRouting.routing.clients, autoRouting.waiting, isAuto, selectedAvailable],
+    [autoRouting.choices, autoRouting.routing.clients, autoRouting.waiting, fleet, isAuto, selectedAvailable],
   );
+  const health = fleetHealth(fleet, snapshotError);
+  // Clients defined only in fleet.json (bots, agents) beside the built-in routes.
+  const configClients = Object.keys(autoRouting.routing.clients)
+    .filter((id) => !ROUTES.some((r) => r.client === id) && !LAUNCHERS.some((l) => l.client === id)
+      && !["opencode", "hermes", "openbot", "vscode", "codex", "claude_code", "pi", "copilot", "hermes_cli", "opencode_cli"].includes(id))
+    .sort();
   const visibleRoutes = ROUTES.filter(({ client }) => settings?.harness_visibility[client] !== false);
   const visibleLaunchers = LAUNCHERS.filter(({ client }) => settings?.harness_visibility[client] !== false);
   return (
@@ -495,8 +480,8 @@ export function TrayMenu() {
         <div className="tray-brand">
           <span className="tray-mark" aria-hidden="true" />
           <div>
-            <strong>Agent Relay - {__APP_VERSION__}</strong>
-            <span>Local inference</span>
+            <strong>Agent Relay <small className="tray-version">{__APP_VERSION__}</small></strong>
+            <span className={`tray-health ${health.level}`} role="status">{health.text}</span>
           </div>
         </div>
         <div className="tray-header-actions">
@@ -559,8 +544,6 @@ export function TrayMenu() {
               <span />
             </span>
           </button>
-          <button className="setting-row" disabled={!autoRouting.loaded} aria-expanded={routingOpen} onClick={() => setRoutingOpen((v) => !v)}>Auto routing {routingOpen ? "⌃" : "⌄"}</button>
-          {routingOpen && <AutoRoutingSettings fleet={fleet} routing={autoRouting.routing} save={autoRouting.save} />}
           <div className="harness-visibility-setting">
             <div>
               <strong>Show harnesses</strong>
@@ -646,6 +629,21 @@ export function TrayMenu() {
               </div>
             )}
           </div>
+          <div className="harness-setup-setting advanced-routing-setting">
+            <button
+              aria-expanded={routingOpen}
+              className="harness-setup-toggle"
+              disabled={!autoRouting.loaded}
+              onClick={() => setRoutingOpen((v) => !v)}
+            >
+              <span>
+                <strong>Advanced routing</strong>
+                <small>Approved models per client, context minimums, reclaimable models.</small>
+              </span>
+              <span aria-hidden="true">{routingOpen ? "⌃" : "⌄"}</span>
+            </button>
+            {routingOpen && <AutoRoutingSettings fleet={fleet} routing={autoRouting.routing} save={autoRouting.save} />}
+          </div>
         </section>
       )}
 
@@ -687,6 +685,7 @@ export function TrayMenu() {
                     {localHost && <small>Local</small>}
                   </strong>
                   <span>{hostSummary(host)}</span>
+                  {hostMemory(host) && <span className="tray-host-memory">{hostMemory(host)}</span>}
                 </span>
                 <span className="chevron" aria-hidden="true">
                   ›
@@ -710,9 +709,9 @@ export function TrayMenu() {
       </div>
       </section>
 
-      {visibleRoutes.length > 0 && (
-        <section className="tray-section" aria-label="Routes">
-          <h2 className="tray-section-title"><span>Routes</span></h2>
+      {(visibleRoutes.length > 0 || configClients.length > 0) && (
+        <section className="tray-section" aria-label="Clients">
+          <h2 className="tray-section-title"><span>Clients</span></h2>
           {visibleRoutes.map(({ client, label }) => {
             const status = fleet?.[client];
             return (
@@ -728,6 +727,15 @@ export function TrayMenu() {
               />
             );
           })}
+          {configClients.map((client) => (
+            <div className="tray-harness tray-config-client" key={client}>
+              <div className="tray-harness-open" aria-label={`${client}: ${routeChip(client, null)}`}>
+                <span>{client.replace(/_/g, " ")}</span>
+                <small className="tray-chip">{autoRouting.choices[client] ? routeChip(client, null) : "Auto · no requests yet"}</small>
+                <span aria-hidden="true" />
+              </div>
+            </div>
+          ))}
         </section>
       )}
 
