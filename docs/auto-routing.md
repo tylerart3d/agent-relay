@@ -433,9 +433,12 @@ temperature) stays as configured.
 }
 ```
 
-- Switch with `agentrelayctl mode turbo` (`mode` alone reads it, `mode off` uses
-  each client's own list) or with **Routing mode** in Auto routing settings. The
-  next request uses it; nothing restarts and no running reply is touched.
+- Relay has no mode switch of its own: which mode to use is decided by the tool
+  beside it (for example a recall UI). Switch on loopback with
+  `PUT http://127.0.0.1:38475/api/v1/routing/mode {"mode": "turbo"}` (`null` uses
+  each client's own list; `GET` returns `active_mode` and the defined `modes`), or
+  with `agentrelayctl mode turbo` (`mode` alone reads it, `mode off` clears it).
+  The next request uses it; nothing restarts and no running reply is touched.
 - Modes are edited in `fleet.json` only; saving settings never changes them or the
   active mode. At most 8 modes, named like clients; a list may name only known
   clients and must hold unique `host/model` entries.
