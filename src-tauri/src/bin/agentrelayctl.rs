@@ -476,7 +476,6 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     let command = match command_name {
         "settings" | "harnesses" | "configure" | "route" | "disconnect" | "reload"
         | "inference" | "launch" | "service" => parse_manage(command_name, command_args)?,
-        "mode" => parse_mode(command_args)?,
         "status" => no_args(command_args, Command::Status)?,
         "health" => no_args(command_args, Command::Health)?,
         "models" => parse_models(command_args)?,
@@ -563,17 +562,6 @@ fn parse_manage(action: &str, args: &[String]) -> Result<Command, String> {
         return Err("--reset cannot be combined with values".into());
     }
     Ok(Command::Manage(body))
-}
-
-/// `mode` reads the routing mode; `mode NAME` switches it; `mode off` clears it.
-fn parse_mode(args: &[String]) -> Result<Command, String> {
-    match args {
-        [] => Ok(Command::Manage(json!({"action":"mode"}))),
-        [name] if !name.starts_with("--") => {
-            Ok(Command::Manage(json!({"action":"mode","mode":name})))
-        }
-        _ => Err("mode takes at most one name (or off)".into()),
-    }
 }
 
 fn parse_models(args: &[String]) -> Result<Command, String> {
@@ -722,8 +710,6 @@ Commands:
                                      mapped to each model's nearest level
   launch <client> --directory PATH           Launch CLI in an existing LOCAL folder
   service <start|stop|restart> [--force]      Control LOCAL llama-swap service
-  mode [NAME|off]                            Read or switch the routing mode
-                                     (named client lists in fleet.json)
 
 Clients: hermes, hermes_cli, opencode, opencode_cli, codex, claude_code,
 pi, copilot, vscode, openbot (route only). Launch uses hermes/opencode for their CLI variants.
@@ -751,9 +737,6 @@ mod tests {
             vec!["inference", "opencode", "--reset"],
             vec!["launch", "pi", "--directory", "/tmp/project with spaces"],
             vec!["service", "restart", "--force"],
-            vec!["mode"],
-            vec!["mode", "turbo"],
-            vec!["mode", "off"],
         ] {
             assert!(matches!(
                 parse_args(strings(&args)).unwrap().command,

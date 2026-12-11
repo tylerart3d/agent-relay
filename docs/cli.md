@@ -91,14 +91,3 @@ The CLI uses these loopback-only endpoints:
 
 The API is intentionally not exposed on the Tailscale listener. The existing
 peer API remains the only remote control surface.
-
-## Routing mode
-
-```powershell
-agentrelayctl mode          # active mode and the names defined in fleet.json
-agentrelayctl mode turbo    # switch; the next request uses it
-agentrelayctl mode off      # each client's own list
-```
-
-Modes are defined in `fleet.json`; see [Auto routing](auto-routing.md#routing-modes-2160).
-

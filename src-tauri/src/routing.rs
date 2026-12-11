@@ -121,38 +121,10 @@ pub struct RoutingConfig {
     pub models: Vec<ApprovedModel>,
     #[serde(default)]
     pub clients: BTreeMap<String, ClientPolicy>,
-    /// Named routing modes (for example `regular` and `turbo`): per client, the
-    /// approved model list that replaces the client's own list while the mode
-    /// is active. Every other client setting stays as configured.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub modes: BTreeMap<String, BTreeMap<String, Vec<ApprovedModel>>>,
-    /// The mode in force; `None` uses each client's own list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_mode: Option<String>,
 }
 
-/// At most this many named routing modes.
-pub const MAX_ROUTING_MODES: usize = 8;
-
 impl RoutingConfig {
-    /// The policy routing uses: the client's own, with the active mode's list.
     pub fn policy(&self, client: &str) -> ClientPolicy {
-        let client = canonical_client(client);
-        let mut policy = self.base_policy(client);
-        if let Some(models) = self
-            .active_mode
-            .as_ref()
-            .and_then(|mode| self.modes.get(mode))
-            .and_then(|lists| lists.get(client))
-        {
-            policy.models = Some(models.clone());
-        }
-        policy
-    }
-
-    /// The client's own saved policy, without the active mode's list. Use this
-    /// to change and save a policy.
-    pub fn base_policy(&self, client: &str) -> ClientPolicy {
         self.clients
             .get(canonical_client(client))
             .cloned()
@@ -226,29 +198,8 @@ impl RoutingConfig {
                 return Err("Concurrent request limit must be between 1 and 64".into());
             }
         }
-        if self.modes.len() > MAX_ROUTING_MODES {
-            return Err(format!("Define at most {MAX_ROUTING_MODES} routing modes"));
-        }
-        for (mode, lists) in &self.modes {
-            if !is_valid_client_name(mode) {
-                return Err(format!(
-                    "Routing mode names use 1-32 lowercase letters, digits or underscores, starting with a letter: {mode}"
-                ));
-            }
-            if let Some(client) = lists.keys().find(|c| !self.knows_client(c)) {
-                return Err(format!(
-                    "Routing mode {mode} names an unknown client: {client}"
-                ));
-            }
-        }
-        if let Some(mode) = self.active_mode.as_ref() {
-            if !self.modes.contains_key(mode) {
-                return Err(format!("Unknown routing mode: {mode}"));
-            }
-        }
         for models in std::iter::once(&self.models)
             .chain(self.clients.values().filter_map(|p| p.models.as_ref()))
-            .chain(self.modes.values().flat_map(|lists| lists.values()))
         {
             if models.len() > 128 {
                 return Err("Approve at most 128 models per list".into());
@@ -1069,7 +1020,6 @@ mod tests {
             ],
             clients: BTreeMap::new(),
             reclaimable_models: vec![],
-            ..Default::default()
         };
         let needs = Requirements {
             capability: ProfileCapability::Chat,
@@ -1102,64 +1052,6 @@ mod tests {
         // Requests in flight always block, whatever the flag says.
         snapshot.hosts[0].active_requests = 1;
         assert!(candidates(&config, "hermes", &snapshot, &needs, None).is_empty());
-    }
-
-    #[test]
-    fn the_active_mode_replaces_only_a_clients_model_list() {
-        let (mut config, mut snapshot, needs) = fixture();
-        snapshot.hosts.iter_mut().for_each(|h| {
-            h.connection = ConnectionState::Online;
-            h.routing_version = crate::fleet::ROUTING_VERSION;
-            h.loaded_model_id = None;
-        });
-        let entry = |model: &str| ApprovedModel {
-            model: model.into(),
-            tools: true,
-        };
-        config.clients.insert(
-            "openbot".into(),
-            ClientPolicy {
-                mode: RouteMode::Auto,
-                models: Some(vec![entry("desktop/qwen"), entry("laptop/qwen")]),
-                prefer_order: true,
-                max_concurrent: Some(1),
-                ..Default::default()
-            },
-        );
-        config.modes.insert(
-            "regular".into(),
-            [("openbot".to_owned(), vec![entry("laptop/qwen")])].into(),
-        );
-        config.modes.insert("turbo".into(), BTreeMap::new());
-        config.validate().unwrap();
-        // No mode, or a mode without a list for this client: its own list.
-        assert_eq!(
-            candidates(&config, "openbot", &snapshot, &needs, None)[0],
-            "desktop/qwen"
-        );
-        config.active_mode = Some("turbo".into());
-        assert_eq!(
-            candidates(&config, "openbot", &snapshot, &needs, None)[0],
-            "desktop/qwen"
-        );
-        // Regular: only the M1-style list; every other setting is kept.
-        config.active_mode = Some("regular".into());
-        assert_eq!(
-            candidates(&config, "openbot", &snapshot, &needs, None),
-            ["laptop/qwen"]
-        );
-        assert_eq!(config.policy("openbot").max_concurrent, Some(1));
-        assert_eq!(config.base_policy("openbot").models.unwrap().len(), 2);
-        // An unknown mode, or a list for an unknown client, is refused.
-        config.active_mode = Some("warp".into());
-        assert!(config.validate().is_err());
-        config.active_mode = None;
-        config
-            .modes
-            .get_mut("turbo")
-            .unwrap()
-            .insert("nobody".into(), vec![entry("laptop/qwen")]);
-        assert!(config.validate().is_err());
     }
 
     #[test]
