@@ -25,7 +25,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 
-const LLAMA_SWAP_VERSION: &str = "v250";
+const LLAMA_SWAP_VERSION: &str = "v282";
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONFIG: &str = "# Agent Relay llama-swap profiles\n# No model is loaded at startup. Add model profiles under `models`.\nhealthCheckTimeout: 600\nglobalTTL: 1800\nunloadTimeout: 5\nmodels: {}\n";

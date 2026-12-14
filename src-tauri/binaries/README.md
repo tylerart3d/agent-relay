@@ -1,11 +1,11 @@
 # Bundled llama-swap
 
-Agent Relay pins [llama-swap v250](https://github.com/mostlygeek/llama-swap/releases/tag/v250), commit `60226b6`, built August 14, 2026.
+Agent Relay pins [llama-swap v282](https://github.com/mostlygeek/llama-swap/releases/tag/v282), commit `d7950a9`, built December 12, 2026.
 
 Included targets:
 
-- `llama-swap-x86_64-pc-windows-msvc.exe` from `llama-swap_250_windows_amd64.zip` (archive SHA-256 `02fa33ffc6e6523989225b80c8e5c10a1ba85b16ed8f417a65b0bbf9d50eca43`)
-- `llama-swap-aarch64-apple-darwin` from `llama-swap_250_darwin_arm64.tar.gz` (archive SHA-256 `ebad7fe9beb7b74a6574582b7180dddc6f6bfe905bed38458bf9eb07d3092eef`)
+- `llama-swap-x86_64-pc-windows-msvc.exe` from `llama-swap_282_windows_amd64.zip` (archive SHA-256 `d5d2eea487f06311119a2add87243cb5d2e309ae0ecf199813d6cdaa76f26ef4`)
+- `llama-swap-aarch64-apple-darwin` from `llama-swap_282_darwin_arm64.tar.gz` (archive SHA-256 `28ee6005c9907585d308364da6c04a66b4322bd9d36e24fcd615e90aace7f7c2`)
 
 Tauri selects the target-specific file from the shared `binaries/llama-swap` sidecar declaration. Update both artifacts together and verify them against the upstream checksum manifest.
 
