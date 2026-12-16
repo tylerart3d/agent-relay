@@ -109,6 +109,11 @@ pub async fn serve(
         .route("/api/v1/status", get(fleet_status))
         .route("/api/v1/routing/waiting", get(routing_waiting))
         .route("/api/v1/routing/decisions", get(routing_decisions))
+        .route("/api/v1/clients/last-requests", get(all_last_requests))
+        .route(
+            "/api/v1/clients/{client}/last-request",
+            get(client_last_request),
+        )
         .route(
             "/api/v1/models/{model_id}/capacity",
             get(local_model_capacity),
@@ -231,6 +236,65 @@ struct DecisionQuery {
 }
 
 /// Recorded Auto outcomes (default: last hour, newest first, at most 500).
+/// The route a client is on and the last request it sent through this Relay:
+/// which model served it and its prefill and decode speed. No content.
+async fn client_last_request(
+    State(state): State<ProxyState>,
+    Path(client): Path<String>,
+) -> Response {
+    if !(crate::routing::is_builtin_client(&client)
+        || crate::routing::is_valid_client_name(&client))
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "client must be a built-in harness or a routing client name",
+        );
+    }
+    Json(last_request_report(&state, &client)).into_response()
+}
+
+async fn all_last_requests(State(state): State<ProxyState>) -> Response {
+    let mut clients: Vec<String> = state.fleet.last_requests.all().into_keys().collect();
+    clients.sort();
+    let reports: Vec<Value> = clients
+        .iter()
+        .map(|client| last_request_report(&state, client))
+        .collect();
+    Json(serde_json::json!({ "clients": reports })).into_response()
+}
+
+fn last_request_report(state: &ProxyState, client: &str) -> Value {
+    let last = state.fleet.last_requests.get(client);
+    let route = state.fleet.routing_config().ok().map(|routing| {
+        let policy = routing.policy(client);
+        match policy.mode {
+            crate::routing::RouteMode::Auto => serde_json::json!({
+                "mode": "auto",
+                "models": policy
+                    .models
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| m.model)
+                    .collect::<Vec<_>>(),
+            }),
+            crate::routing::RouteMode::Pinned => serde_json::json!({
+                "mode": "pinned",
+                "model": state.fleet.route_choices().get(client).cloned(),
+            }),
+        }
+    });
+    let age_seconds = last
+        .as_ref()
+        .map(|l| ((now_ms() - l.completed_at_ms).max(0) / 1000) as u64);
+    serde_json::json!({
+        "client": client,
+        "route": route,
+        "last_request": last,
+        "age_seconds": age_seconds,
+    })
+}
+
 async fn routing_decisions(
     State(state): State<ProxyState>,
     axum::extract::Query(query): axum::extract::Query<DecisionQuery>,
@@ -2825,16 +2889,36 @@ impl GenerationObserver {
         let Some(telemetry) = &self.telemetry else {
             return;
         };
+        let completed_at_ms = now_ms();
+        let duration_ms = finished.duration_since(self.started).as_millis() as u64;
+        let ttft_ms = self
+            .first_output_at
+            .map(|first| first.duration_since(self.started).as_millis() as u64);
+        self.fleet.last_requests.record(
+            &self.client,
+            crate::last_request::LastRequest::new(
+                format!("{}/{}", self.host_id, self.model_id),
+                outcome.clone(),
+                completed_at_ms,
+                &crate::last_request::Measured {
+                    duration_ms,
+                    time_to_first_token_ms: ttft_ms,
+                    prompt_tokens: metrics.prompt_tokens,
+                    cached_prompt_tokens: metrics.cached_prompt_tokens,
+                    output_tokens: metrics.output_tokens,
+                    reported_prefill: metrics.reported_prefill,
+                    reported_decode: metrics.reported_decode,
+                },
+            ),
+        );
         telemetry.record_request(RequestTelemetry {
-            completed_at_ms: now_ms(),
+            completed_at_ms,
             host_id: self.host_id.clone(),
             model_id: self.model_id.clone(),
             client: self.client.clone(),
             outcome,
-            duration_ms: finished.duration_since(self.started).as_millis() as u64,
-            ttft_ms: self
-                .first_output_at
-                .map(|first| first.duration_since(self.started).as_millis() as u64),
+            duration_ms,
+            ttft_ms,
             prompt_tokens: metrics.prompt_tokens,
             output_tokens: metrics.output_tokens,
             tokens_per_second: metrics.tokens_per_second,
@@ -3073,6 +3157,10 @@ struct GenerationMetrics {
     prompt_tokens: Option<u64>,
     output_tokens: Option<u64>,
     tokens_per_second: Option<f32>,
+    /// Runtime-reported speeds (llama.cpp `timings`), for the last-request report.
+    reported_prefill: Option<f32>,
+    reported_decode: Option<f32>,
+    cached_prompt_tokens: Option<u64>,
 }
 
 fn generation_metrics(body: &[u8], elapsed: Duration) -> GenerationMetrics {
@@ -3080,6 +3168,7 @@ fn generation_metrics(body: &[u8], elapsed: Duration) -> GenerationMetrics {
     let mut explicit = None;
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
+    let mut extra = ReportedSpeeds::default();
 
     if let Ok(value) = serde_json::from_str::<Value>(&text) {
         collect_generation_metrics(
@@ -3088,6 +3177,7 @@ fn generation_metrics(body: &[u8], elapsed: Duration) -> GenerationMetrics {
             &mut prompt_tokens,
             &mut completion_tokens,
         );
+        extra.collect(&value);
     }
     for line in text.lines() {
         let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
@@ -3103,6 +3193,7 @@ fn generation_metrics(body: &[u8], elapsed: Duration) -> GenerationMetrics {
                 &mut prompt_tokens,
                 &mut completion_tokens,
             );
+            extra.collect(&value);
         }
     }
 
@@ -3116,6 +3207,43 @@ fn generation_metrics(body: &[u8], elapsed: Duration) -> GenerationMetrics {
         prompt_tokens,
         output_tokens: completion_tokens,
         tokens_per_second,
+        reported_prefill: extra.prefill,
+        reported_decode: extra.decode,
+        cached_prompt_tokens: extra.cached,
+    }
+}
+
+#[derive(Default)]
+struct ReportedSpeeds {
+    prefill: Option<f32>,
+    decode: Option<f32>,
+    cached: Option<u64>,
+}
+
+impl ReportedSpeeds {
+    fn collect(&mut self, value: &Value) {
+        let speed = |key: &str| {
+            value
+                .get("timings")
+                .and_then(|timings| timings.get(key))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        if let Some(v) = speed("prompt_per_second") {
+            self.prefill = Some(v);
+        }
+        if let Some(v) = speed("predicted_per_second") {
+            self.decode = Some(v);
+        }
+        let cached = value
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| value.pointer("/usage/cache_read_input_tokens"))
+            .or_else(|| value.pointer("/timings/cache_n"))
+            .and_then(Value::as_u64);
+        if let Some(cached) = cached {
+            self.cached = Some(self.cached.unwrap_or(0).max(cached));
+        }
     }
 }
 
@@ -4765,5 +4893,35 @@ mod tests {
             assert!(contains_stream_terminal(terminal));
         }
         assert!(!contains_stream_terminal(b"event: response.failed\n\n"));
+    }
+}
+
+#[cfg(test)]
+mod last_request_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn last_request_metrics_read_runtime_speeds_and_cached_tokens() {
+        let llama = br#"{"usage":{"prompt_tokens":1200,"completion_tokens":85,"prompt_tokens_details":{"cached_tokens":1000}},"timings":{"prompt_per_second":512.5,"predicted_per_second":84.9,"cache_n":1000}}"#;
+        let m = generation_metrics(llama, Duration::from_secs(2));
+        assert_eq!(m.reported_prefill, Some(512.5));
+        assert_eq!(m.reported_decode, Some(84.9));
+        assert_eq!(m.cached_prompt_tokens, Some(1000));
+        let stream = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2},\"timings\":{\"prompt_per_second\":300.0,\"predicted_per_second\":40.0}}\n\ndata: [DONE]\n\n";
+        let m = generation_metrics(stream, Duration::from_secs(1));
+        assert_eq!(
+            (m.reported_prefill, m.reported_decode),
+            (Some(300.0), Some(40.0))
+        );
+        let openai = br#"{"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+        let m = generation_metrics(openai, Duration::from_secs(1));
+        assert_eq!(
+            (
+                m.reported_prefill,
+                m.reported_decode,
+                m.cached_prompt_tokens
+            ),
+            (None, None, None)
+        );
     }
 }
