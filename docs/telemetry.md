@@ -43,6 +43,29 @@ GET http://127.0.0.1:38475/api/v1/routing/decisions?since_ms=<epoch ms>&until_ms
 ```
 
 The defaults are the last hour, newest first, and 200 rows (at most 500).
+
+## Last request per client
+
+Relay keeps, in memory only, the last generation request each client sent
+through this machine's proxy: the `host/model` that served it, outcome, finish
+time, duration, time to first token, prompt, cached and output token counts, and
+prefill and decode tokens per second. Speeds come from the model server when it
+reports them (llama.cpp `timings`, `speed_source: runtime`); otherwise Relay
+estimates them from token counts and its own timing, which then includes
+queueing and model loading (`speed_source: estimated`). Prefill counts only
+prompt tokens not taken from the cache. Nothing is written to disk and no
+request text is kept. The record covers every route mode, unlike Auto
+decisions. Read it on the loopback listener:
+
+```text
+GET http://127.0.0.1:38475/api/v1/clients/<client>/last-request
+GET http://127.0.0.1:38475/api/v1/clients/last-requests
+```
+
+Each report also gives the client's route: `auto` with its model list, or
+`pinned`. `agentrelayctl last-request <client>` prints the same report, and
+`agentrelayctl mcp --client <client>` serves it to harnesses as the read-only
+MCP tool `agent_relay_model` (see [cli.md](cli.md)).
 Unloads made by the idle-foreground release rule are lifecycle events with action
 `release_for_background`.
 

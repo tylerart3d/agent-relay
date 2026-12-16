@@ -49,6 +49,7 @@ pub struct FleetService {
     pub(crate) routing_waiting: Arc<crate::admission::Waiting>,
     pub(crate) client_limits: Arc<crate::admission::ClientLimits>,
     session_choices: Mutex<HashMap<(String, u64), (String, Instant)>>,
+    pub(crate) last_requests: crate::last_request::LastRequests,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +299,7 @@ impl FleetService {
             client_limits: Arc::default(),
             admissions: Arc::default(),
             session_choices: Mutex::default(),
+            last_requests: Default::default(),
             snapshot: RwLock::new(FleetSnapshot {
                 local_host_id: config.local_host_id.clone(),
                 config_path: config_dir.join(CONFIG_FILE_NAME).display().to_string(),

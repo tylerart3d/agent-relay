@@ -88,6 +88,23 @@ The CLI uses these loopback-only endpoints:
 - `GET /api/v1/status`
 - `POST /api/v1/control/load` with `host_id`, `model_id`, and `force`
 - `POST /api/v1/control/unload` with `host_id` and `force`
+- `GET /api/v1/clients/{client}/last-request` (`last-request`, `mcp`)
+
+## Model tool for harnesses (2.18.0)
+
+`agentrelayctl mcp [--client NAME]` is an MCP stdio server with one read-only
+tool, `agent_relay_model`. It returns the client's route, the model that served
+its last request, when, and prefill and decode tokens per second, as a text
+summary plus the JSON report. `--client` sets the client the tool reports when
+the caller passes none; a caller may name another client. Register it in a
+harness as a stdio MCP server, for example:
+
+```text
+command: <install dir>/agentrelayctl(.exe)
+args:    ["mcp", "--client", "openbot"]
+```
+
+`agentrelayctl last-request <client>` prints the same report as JSON.
 
 The API is intentionally not exposed on the Tailscale listener. The existing
 peer API remains the only remote control surface.

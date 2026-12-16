@@ -39,6 +39,12 @@ enum Command {
         prompt: PromptSource,
         max_tokens: u32,
     },
+    LastRequest {
+        client: String,
+    },
+    Mcp {
+        client: Option<String>,
+    },
     Version,
     Help,
 }
@@ -79,6 +85,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Command::Mcp {
+        client: default_client,
+    } = &cli.command
+    {
+        return match mcp::serve(&client, &cli.endpoint, default_client.as_deref()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("agentrelayctl mcp: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match execute(&client, &cli).await {
         Ok((value, code)) => {
             print_json(&value, cli.pretty);
@@ -141,7 +159,17 @@ async fn execute(client: &Client, cli: &Cli) -> Result<(Value, u8), String> {
             prompt,
             max_tokens,
         } => chat(client, &cli.endpoint, model, prompt, *max_tokens).await,
-        Command::Version | Command::Help => unreachable!(),
+        Command::LastRequest { client: name } => {
+            let (status, body) = request_json(
+                client,
+                Method::GET,
+                &endpoint(&cli.endpoint, &mcp::last_request_path(name)),
+                None,
+            )
+            .await?;
+            Ok(response_envelope(status, "last_request", body))
+        }
+        Command::Version | Command::Help | Command::Mcp { .. } => unreachable!(),
     }
 }
 
@@ -485,6 +513,19 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
             force: parse_force_only(command_args)?,
         },
         "chat" => parse_chat(command_args)?,
+        "last-request" => match command_args {
+            [client] => Command::LastRequest {
+                client: client.clone(),
+            },
+            _ => return Err("last-request requires one client name".into()),
+        },
+        "mcp" => match command_args {
+            [] => Command::Mcp { client: None },
+            [flag, client] if flag == "--client" => Command::Mcp {
+                client: Some(client.clone()),
+            },
+            _ => return Err("usage: mcp [--client NAME]".into()),
+        },
         "version" | "--version" | "-V" => no_args(command_args, Command::Version)?,
         "help" | "--help" | "-h" => Command::Help,
         other => return Err(format!("unknown command: {other}")),
@@ -697,6 +738,10 @@ Commands:
        [--max-tokens N]
   chat <host>/<model> --stdin                 Read a prompt from stdin
        [--max-tokens N]
+  last-request <client>                      Model, route and speed of the
+                                             client's last request
+  mcp [--client NAME]                        Serve the agent_relay_model tool
+                                             over MCP stdio for a harness
   version                                    Print the CLI version
   settings                                   Read saved controls
   harnesses <host>                           Inspect harness setup
@@ -720,9 +765,333 @@ Exit codes: 0 success, 1 server error, 2 usage, 3 connection, 4 conflict,
 5 not found, 6 unavailable. AGENTRELAY_ENDPOINT overrides the default endpoint."#
 }
 
+mod mcp {
+    //! Minimal MCP stdio server: one read-only tool that reports which model
+    //! Agent Relay used for a client's last request and how fast it ran.
+    use std::io::{BufRead, Write};
+
+    use reqwest::{Client, Method};
+    use serde_json::{json, Value};
+
+    const PROTOCOL: &str = "2025-06-18";
+    const TOOL: &str = "agent_relay_model";
+
+    pub fn last_request_path(client: &str) -> String {
+        format!("/api/v1/clients/{}/last-request", urlencode(client))
+    }
+
+    fn urlencode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    pub async fn serve(
+        client: &Client,
+        base: &str,
+        default_client: Option<&str>,
+    ) -> Result<(), String> {
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        for line in stdin.lock().lines() {
+            let line = line.map_err(|error| error.to_string())?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some(reply) = handle(client, base, default_client, &line).await else {
+                continue;
+            };
+            writeln!(stdout, "{reply}").map_err(|error| error.to_string())?;
+            stdout.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// One JSON-RPC message in, at most one reply out (notifications get none).
+    pub async fn handle(
+        client: &Client,
+        base: &str,
+        default_client: Option<&str>,
+        line: &str,
+    ) -> Option<Value> {
+        let message: Value = match serde_json::from_str(line) {
+            Ok(message) => message,
+            Err(_) => return Some(error(Value::Null, -32700, "parse error")),
+        };
+        let id = message.get("id").cloned()?;
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        Some(match method {
+            "initialize" => result(
+                id,
+                json!({
+                    "protocolVersion": message
+                        .pointer("/params/protocolVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or(PROTOCOL),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "agent-relay", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            ),
+            "ping" => result(id, json!({})),
+            "tools/list" => result(id, json!({"tools": [tool_definition(default_client)]})),
+            "tools/call" => {
+                if message.pointer("/params/name").and_then(Value::as_str) != Some(TOOL) {
+                    return Some(error(id, -32602, "unknown tool"));
+                }
+                let requested = message
+                    .pointer("/params/arguments/client")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty())
+                    .or(default_client);
+                result(id, call(client, base, requested).await)
+            }
+            _ => error(id, -32601, "method not found"),
+        })
+    }
+
+    fn tool_definition(default_client: Option<&str>) -> Value {
+        let about_client = match default_client {
+            Some(name) => format!("Agent Relay client to report; defaults to \"{name}\"."),
+            None => "Agent Relay client to report, for example openbot or hermes.".to_owned(),
+        };
+        json!({
+            "name": TOOL,
+            "title": "Agent Relay model",
+            "description": "Which model Agent Relay used for this agent's last request, the route \
+                (Auto list or pinned model), when it finished, and prefill and decode speed in \
+                tokens per second. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"client": {"type": "string", "description": about_client}},
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        })
+    }
+
+    async fn call(client: &Client, base: &str, requested: Option<&str>) -> Value {
+        let Some(name) = requested else {
+            return tool_error("No client given. Pass client, for example openbot or hermes.");
+        };
+        let url = format!("{}{}", base.trim_end_matches('/'), last_request_path(name));
+        match super::request_json(client, Method::GET, &url, None).await {
+            Ok((status, body)) if status.is_success() => json!({
+                "content": [{"type": "text", "text": summary(&body)}],
+                "structuredContent": body,
+            }),
+            Ok((_, body)) => tool_error(
+                body.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Agent Relay refused the request"),
+            ),
+            Err(error) => tool_error(&format!("Agent Relay is not reachable: {error}")),
+        }
+    }
+
+    pub fn summary(report: &Value) -> String {
+        let client = report.get("client").and_then(Value::as_str).unwrap_or("?");
+        let route = match report.pointer("/route/mode").and_then(Value::as_str) {
+            Some("auto") => {
+                let models: Vec<&str> = report
+                    .pointer("/route/models")
+                    .and_then(Value::as_array)
+                    .map(|m| m.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                format!("Auto route ({})", models.join(", "))
+            }
+            Some("pinned") => match report.pointer("/route/model").and_then(Value::as_str) {
+                Some(model) => format!("pinned route ({model})"),
+                None => "pinned route".to_owned(),
+            },
+            _ => "unknown route".to_owned(),
+        };
+        let Some(last) = report.get("last_request").filter(|l| !l.is_null()) else {
+            return format!(
+                "{client} is on the {route}. Agent Relay has no request from it since it started."
+            );
+        };
+        let text = |key: &str| last.get(key).and_then(Value::as_str).unwrap_or("?");
+        let number = |key: &str| last.get(key).and_then(Value::as_f64);
+        let mut out = format!(
+            "{client}'s last request was served by {} on the {route}, {} ago ({}).",
+            text("model"),
+            age(report
+                .get("age_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)),
+            text("outcome"),
+        );
+        let speed = |v: Option<f64>| {
+            v.map(|v| format!("{v:.1} tok/s"))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        if number("prefill_tokens_per_second").is_some()
+            || number("decode_tokens_per_second").is_some()
+        {
+            out.push_str(&format!(
+                " Prefill {}, decode {} ({}).",
+                speed(number("prefill_tokens_per_second")),
+                speed(number("decode_tokens_per_second")),
+                match text("speed_source") {
+                    "runtime" => "reported by the model server",
+                    _ => "estimated by Relay, includes queueing and loading",
+                },
+            ));
+        } else {
+            out.push_str(" No speed was measured for it.");
+        }
+        if let Some(prompt) = number("prompt_tokens") {
+            out.push_str(&format!(" Prompt {prompt:.0} tokens"));
+            if let Some(cached) = number("cached_prompt_tokens").filter(|c| *c > 0.0) {
+                out.push_str(&format!(" ({cached:.0} from cache)"));
+            }
+            if let Some(output) = number("output_tokens") {
+                out.push_str(&format!(", output {output:.0}"));
+            }
+            out.push('.');
+        }
+        out
+    }
+
+    fn age(seconds: u64) -> String {
+        match seconds {
+            0..=59 => format!("{seconds} s"),
+            60..=3599 => format!("{} min", seconds / 60),
+            _ => format!("{:.1} h", seconds as f64 / 3600.0),
+        }
+    }
+
+    fn tool_error(message: &str) -> Value {
+        json!({"content": [{"type": "text", "text": message}], "isError": true})
+    }
+
+    fn result(id: Value, result: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+
+    fn error(id: Value, code: i64, message: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_last_request_and_mcp_commands() {
+        assert_eq!(
+            parse_args(strings(&["last-request", "openbot"]))
+                .unwrap()
+                .command,
+            Command::LastRequest {
+                client: "openbot".into()
+            }
+        );
+        assert_eq!(
+            parse_args(strings(&["mcp"])).unwrap().command,
+            Command::Mcp { client: None }
+        );
+        assert_eq!(
+            parse_args(strings(&["mcp", "--client", "hermes"]))
+                .unwrap()
+                .command,
+            Command::Mcp {
+                client: Some("hermes".into())
+            }
+        );
+        assert!(parse_args(strings(&["last-request"])).is_err());
+        assert!(parse_args(strings(&["mcp", "--client"])).is_err());
+        assert_eq!(
+            mcp::last_request_path("a b/c"),
+            "/api/v1/clients/a%20b%2Fc/last-request"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_answers_handshake_and_lists_one_read_only_tool() {
+        let client = Client::new();
+        let base = "http://127.0.0.1:9";
+        let init = mcp::handle(&client, base, Some("openbot"),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#)
+            .await.unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(mcp::handle(
+            &client,
+            base,
+            None,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .await
+        .is_none());
+        let list = mcp::handle(
+            &client,
+            base,
+            Some("openbot"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "agent_relay_model");
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        let unknown = mcp::handle(
+            &client,
+            base,
+            None,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"other"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+        let no_client = mcp::handle(&client, base, None,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agent_relay_model","arguments":{}}}"#)
+            .await.unwrap();
+        assert_eq!(no_client["result"]["isError"], true);
+        let offline = mcp::handle(&client, base, Some("openbot"),
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"agent_relay_model"}}"#)
+            .await.unwrap();
+        assert_eq!(offline["result"]["isError"], true);
+        assert_eq!(
+            mcp::handle(&client, base, None, "not json").await.unwrap()["error"]["code"],
+            -32700
+        );
+    }
+
+    #[test]
+    fn mcp_summary_names_model_route_and_speeds() {
+        let report = json!({
+            "client": "openbot",
+            "route": {"mode": "auto", "models": ["workstation/q4", "m1-pro/q4"]},
+            "age_seconds": 125,
+            "last_request": {
+                "model": "workstation/q4", "outcome": "success",
+                "prompt_tokens": 1200, "cached_prompt_tokens": 1000, "output_tokens": 85,
+                "prefill_tokens_per_second": 512.3, "decode_tokens_per_second": 84.9,
+                "speed_source": "runtime"
+            }
+        });
+        assert_eq!(
+            mcp::summary(&report),
+            "openbot's last request was served by workstation/q4 on the Auto route \
+             (workstation/q4, m1-pro/q4), 2 min ago (success). Prefill 512.3 tok/s, decode \
+             84.9 tok/s (reported by the model server). Prompt 1200 tokens (1000 from cache), \
+             output 85."
+        );
+        let idle = json!({"client": "hermes", "route": {"mode": "pinned", "model": null}, "last_request": null});
+        assert_eq!(
+            mcp::summary(&idle),
+            "hermes is on the pinned route. Agent Relay has no request from it since it started."
+        );
+    }
 
     #[test]
     fn parses_all_management_commands() {

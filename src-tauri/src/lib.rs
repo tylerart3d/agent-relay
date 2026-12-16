@@ -14,6 +14,7 @@ mod hermes_bridge;
 pub mod kv_cache;
 pub mod kv_cache_outcome;
 pub mod kv_cache_runtime;
+mod last_request;
 mod llama_swap;
 mod local_harness;
 mod metrics;
