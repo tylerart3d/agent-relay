@@ -1321,7 +1321,7 @@ impl LlamaSwapSupervisor {
                 config::set_model_context_override(&self.config_dir, qualified_model, context)?;
             }
             self.control_client
-                .get(model_probe_url(&self.endpoint, model_id))
+                .get(load_probe_url(&self.endpoint, model_id, profile))
                 .send()
                 .await
                 .map_err(|e| format!("failed to load embeddings: {e}"))?
@@ -1409,7 +1409,7 @@ impl LlamaSwapSupervisor {
                     urlencoding::encode(model_id)
                 )
             } else {
-                model_probe_url(&self.endpoint, model_id)
+                load_probe_url(&self.endpoint, model_id, profile)
             })
             .send()
             .await
@@ -2664,6 +2664,21 @@ fn resolve_config_path(config_dir: &Path, configured: &str) -> PathBuf {
         path
     } else {
         config_dir.join(path)
+    }
+}
+
+/// The request that makes llama-swap start a profile and waits until it is ready.
+/// Worker services only promise `GET /health` (the worker proxy forwards nothing
+/// else outside `v1/`), and some, such as whisper.cpp's server, have no
+/// `/v1/models`; everything else is probed through its model list.
+fn load_probe_url(endpoint: &str, model_id: &str, profile: &ModelProfile) -> String {
+    if profile.is_worker_service() {
+        format!(
+            "{endpoint}/upstream/{}/health",
+            urlencoding::encode(model_id)
+        )
+    } else {
+        model_probe_url(endpoint, model_id)
     }
 }
 
@@ -5046,6 +5061,40 @@ mod tests {
         assert_eq!(
             model_probe_url("http://127.0.0.1:38474", "bonsai 27b/q4"),
             "http://127.0.0.1:38474/upstream/bonsai%2027b%2Fq4/v1/models"
+        );
+    }
+
+    #[test]
+    fn worker_services_load_through_health_and_models_through_their_list() {
+        let profile = |kind, capabilities| ModelProfile {
+            id: "whisper-stt".into(),
+            priority: Default::default(),
+            display_name: "Whisper".into(),
+            runtime: "whisper.cpp".into(),
+            kind,
+            capabilities,
+            lifecycle_adapter: "llama_swap".into(),
+            resource_pool: "speech".into(),
+            context_length: None,
+            parallel_slots: None,
+            inference_controls: crate::domain::InferenceControls::default(),
+        };
+        let endpoint = "http://127.0.0.1:38474";
+        let stt = profile(
+            WorkloadKind::Worker,
+            vec![
+                ProfileCapability::HttpService,
+                ProfileCapability::SpeechToText,
+            ],
+        );
+        assert_eq!(
+            load_probe_url(endpoint, "whisper stt", &stt),
+            "http://127.0.0.1:38474/upstream/whisper%20stt/health"
+        );
+        let embeddings = profile(WorkloadKind::Text, vec![ProfileCapability::Embeddings]);
+        assert_eq!(
+            load_probe_url(endpoint, "embed", &embeddings),
+            "http://127.0.0.1:38474/upstream/embed/v1/models"
         );
     }
 

@@ -305,7 +305,8 @@ A worker in its own `resource_pool` (anything other than `default`) is an indepe
 service, like an isolated embedding service: it runs alongside the host's one foreground
 model and never blocks Auto, background OCR admission, or the idle-foreground release.
 Its llama-swap profile must sit in a non-exclusive group so loading it never evicts the
-foreground model. A worker whose metadata lists `text_to_speech` or `speech_to_text`
+foreground model. Relay loads a worker by requesting its `GET /health` through llama-swap,
+since a worker need not serve `/v1/models` (whisper.cpp's server does not). A worker whose metadata lists `text_to_speech` or `speech_to_text`
 also serves the client voice route `/clients/<client>/voice/v1/` with `GET models`,
 `GET audio/voices`, `GET audio/speech/voices`, `POST audio/speech` and
 `POST audio/transcriptions`. Relay forwards each to the local machine's speech worker
