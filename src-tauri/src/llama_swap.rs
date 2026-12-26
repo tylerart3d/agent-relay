@@ -28,6 +28,9 @@ use serde_json::Value;
 const LLAMA_SWAP_VERSION: &str = "v282";
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an unload may take. A cache adapter writes the conversation to disk
+/// first; keep this under `fleet::PEER_UNLOAD_TIMEOUT` so a peer gets the answer.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_CONFIG: &str = "# Agent Relay llama-swap profiles\n# No model is loaded at startup. Add model profiles under `models`.\nhealthCheckTimeout: 600\nglobalTTL: 1800\nunloadTimeout: 5\nmodels: {}\n";
 
 pub(crate) struct VoiceSessionLease {
@@ -1840,7 +1843,7 @@ impl LlamaSwapSupervisor {
 
     async fn unload_one(&self, model_id: &str) -> Result<(), String> {
         tokio::time::timeout(
-            Duration::from_secs(10),
+            UNLOAD_TIMEOUT,
             self.control_client
                 .post(format!(
                     "{}/api/models/unload/{}",
@@ -1889,7 +1892,7 @@ impl LlamaSwapSupervisor {
 
     async fn unload_upstream(&self) -> Result<(), String> {
         tokio::time::timeout(
-            Duration::from_secs(10),
+            UNLOAD_TIMEOUT,
             self.control_client
                 .post(format!("{}/api/models/unload", self.endpoint))
                 .send(),
@@ -4348,6 +4351,65 @@ mod tests {
         assert_eq!(value["args"][1], "65536");
         assert_eq!(value["vision"]["max_tokens"], 2048);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A cache adapter saves the conversation while llama-swap answers the unload.
+    #[tokio::test]
+    async fn an_unload_waits_for_a_slow_conversation_save() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        assert!(UNLOAD_TIMEOUT < crate::fleet::PEER_UNLOAD_TIMEOUT);
+        let unloaded = Arc::new(AtomicBool::new(false));
+        let (models, running, flag) = (unloaded.clone(), unloaded.clone(), unloaded.clone());
+        let app = Router::new()
+            .route("/v1/models", get(move || { let done = models.clone(); async move {
+                let state = if done.load(Ordering::SeqCst) { "unloaded" } else { "loaded" };
+                Json(serde_json::json!({"data":[{"id":"chat","status":{"value":state}}]}))
+            } }))
+            .route("/running", get(move || { let done = running.clone(); async move {
+                Json(if done.load(Ordering::SeqCst) {
+                    serde_json::json!({"running":[]})
+                } else {
+                    serde_json::json!({"running":[{"model":"chat","state":"ready","proxy":"http://127.0.0.1:9999"}]})
+                })
+            } }))
+            .route("/api/models/unload", post(move || { let flag = flag.clone(); async move {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+                flag.store(true, Ordering::SeqCst);
+                "ok"
+            } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory =
+            std::env::temp_dir().join(format!("relay-slow-unload-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let config: FleetConfig = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"local_host_id":"test","poll_interval_seconds":5,"request_timeout_ms":1000,"peer_api_port":38473,
+            "hosts":[{"id":"test","display_name":"Test","address":"127.0.0.1","hardware":"test"}],
+            "llama_swap":{"listen_address":address.to_string(),"config_path":"llama-swap.yaml"}
+        })).unwrap();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let telemetry = Arc::new(TelemetryStore::new(&directory).unwrap());
+        let supervisor =
+            LlamaSwapSupervisor::new(&config.llama_swap, &directory, fleet, telemetry).unwrap();
+        supervisor.sync_inventory().await.unwrap();
+        let outcome = supervisor.unload_models(false).await.unwrap();
+        assert_eq!(outcome.state, ControlState::Applied);
+        assert!(outcome.loaded_model_id.is_none());
+        server.abort();
+        drop(supervisor);
+        fs::remove_dir_all(directory).ok();
     }
 
     #[tokio::test]

@@ -342,6 +342,9 @@ macOS llama.cpp profiles, `runtime-cache/llama_cache.py` saves through llama-swa
 preserves streaming; inference still traverses llama-swap so TTL measures actual
 idle time. A failed restore restarts the native child cleanly. An exclusive
 runtime lease and hourly user maintenance job protect recovery and retention.
+On Windows, `strata_cache.py` does this for Strata, and `llama_disk.py` stops
+llama-server cleanly so its own disk prompt cache is written. Relay allows an unload
+25 seconds for the save.
 See [the cache contract and runtime validation](persistent-kv-cache.md) before
 enabling a runtime. Cache payloads are private local data, never telemetry.
 

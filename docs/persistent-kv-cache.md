@@ -241,6 +241,53 @@ stayed in slot 0 while the side request used slot 1, and the next turn read in
 Strata still requires one slot. The llama.cpp adapter now reports save and
 restore outcomes to Relay's status, as the Strata adapter does.
 
+### Every new profile keeps its conversation - 2026-12-26
+
+A new chat profile should save its conversation on unload. Use what its engine offers:
+
+| Engine | Method |
+| --- | --- |
+| Strata main engine (Qwen3.8, Qwen4) | `strata_cache.py` |
+| llama.cpp with `--cache-disk`, Windows | `llama_disk.py` |
+| llama.cpp with `--cache-disk`, macOS | The flags alone, no adapter |
+| llama.cpp without it, macOS | `llama_cache.py` |
+| Strata `dsv41` (DeepSeek V4.1), Windows | `llama_disk.py --dsv41-slots-gb` |
+| Strata `nemochonk` (Mistral 5 Nano, 0.1.94) | None found; it keeps conversations in RAM only |
+
+Before enabling a profile, check cached tokens in a request after a real unload and
+load. A successful save alone proves nothing.
+
+What broke on WORKSTATION's shared Qwen4 (one slot):
+
+- recall_text requests, mostly under 4,096 tokens, replaced the bots' conversations, so
+  unloads reported `skipped`. `--snapshot-idle` saves a conversation while it is live.
+- Strata 0.2.31 kept 8,192 MiB free and refused a restore for 45 s with about 4,000 MiB
+  available. See the README for the setting.
+
+`llama_disk.py`, tested under llama-swap v282 with llama.cpp b13689 and a 0.6B model on
+the CPU: two 2,800-token conversations and a short request, then an unload. Both files
+were written in 0.6 s. After the reload each next turn read 3 tokens and reused 2,800.
+With `--cache-ram` below the conversation's size nothing was saved.
+
+`--cache-disk` alone, tested on the M1 through Relay with Mistral 5 Nano and llama.cpp
+b13692: after an unload and load, the next turn of a 21,000-token conversation read 11
+tokens in 0.3 s. The first read had taken 91 s. Its file was 456 MB and the unload took
+0.9 s. File sizes at 6,300 and 21,000 tokens suggest about 1.7 GB for a full 128K.
+
+Tested on WORKSTATION through Relay: a first turn, a second turn, a short request from
+another client, an unload, a load, then the next turn.
+
+| Model | Conversation | Next turn after the reload | Saved file |
+| --- | --- | --- | --- |
+| Qwen4, Strata, `--snapshot-idle 3` | 22,537 tokens | read 21 tokens, 0.5 s | 423 MB |
+| Hy4.1, llama.cpp b13689 | 18,547 tokens | read 25 tokens, 10.9 s (first turn 44 s) | 239 MB |
+| DeepSeek V4.1, Strata 0.2.43 | 12,653 tokens | read 14 tokens | 23 MB |
+
+The DeepSeek engine keeps slots in RAM and writes them only when it is told to quit. A
+forced kill loses them. Without `STRATA_DS4_SLOT_KEEP` it keeps none.
+
+Relay waits up to 25 seconds for an unload, so a large save does not report a failure.
+
 Disk caching addresses unload/reload overhead. It does not remove single-slot
 queueing, an unrelated conversation's prefill, or OpenBot's five-minute agent
 silence limit; see [OpenBot timeout findings](openbot.md).
