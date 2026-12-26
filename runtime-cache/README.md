@@ -183,8 +183,9 @@ Ctrl+Break and waits instead. It needs no probe, runtime hash or slot settings.
   bigger one with only a log line, and nothing is saved.
 - Use a directory of its own per profile. `--cache-disk-max-size` (MiB) is required;
   the oldest files go first. Files not written for ten days are removed at load.
-- On macOS and Linux llama-swap already stops llama-server with SIGTERM, so
-  `--cache-disk` should need no adapter there. That is not tested yet.
+- On macOS llama-swap already stops llama-server with SIGTERM, so `--cache-disk`
+  needs no adapter there. Create the directory first, with mode 700. Linux should
+  behave the same; it is not tested.
 
 ```text
 python runtime-cache/test_llama_disk.py

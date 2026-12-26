@@ -249,7 +249,8 @@ A new chat profile should save its conversation on unload. Use what its engine o
 | --- | --- |
 | Strata main engine (Qwen3.8, Qwen4) | `strata_cache.py` |
 | llama.cpp with `--cache-disk`, Windows | `llama_disk.py` |
-| llama.cpp, macOS | `llama_cache.py` |
+| llama.cpp with `--cache-disk`, macOS | The flags alone, no adapter |
+| llama.cpp without it, macOS | `llama_cache.py` |
 | Strata `dsv41` (DeepSeek V4.1) | The engine has its own disk slots (`STRATA_DS4_SLOT_*`); not tested |
 | Strata `nemochonk` (Mistral 5 Nano, 0.1.94) | None found; it keeps conversations in RAM only |
 
@@ -267,6 +268,11 @@ What broke on WORKSTATION's shared Qwen4 (one slot):
 the CPU: two 2,800-token conversations and a short request, then an unload. Both files
 were written in 0.6 s. After the reload each next turn read 3 tokens and reused 2,800.
 With `--cache-ram` below the conversation's size nothing was saved.
+
+`--cache-disk` alone, tested on the M1 through Relay with Mistral 5 Nano and llama.cpp
+b13692: after an unload and load, the next turn of a 21,000-token conversation read 11
+tokens in 0.3 s. The first read had taken 91 s. Its file was 456 MB and the unload took
+0.9 s. File sizes at 6,300 and 21,000 tokens suggest about 1.7 GB for a full 128K.
 
 Relay waits up to 25 seconds for an unload, so a large save does not report a failure.
 
