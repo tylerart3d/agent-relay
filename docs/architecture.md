@@ -89,9 +89,11 @@ idle hosts. It cannot evict a foreground profile a user or a direct request
 loaded; it may replace a model that Auto itself loaded once that model has served
 nothing for five minutes (`AUTO_SWAP_IDLE`), so an agent pausing between steps
 keeps its model. Target-side lifecycle locks serialize readiness and
-active-request registration. Off prevents future admissions without cancelling
-existing streams, then unloads the machine's models once admitted work finishes.
-Switching back On first cancels that release. A harness launched from Relay in
+active-request registration. Off keeps Auto away from the machine: Auto neither
+loads a model there nor uses one that is loaded. Requests and loads that name the
+model work as usual. Off cancels no stream; it unloads the machine's models once
+admitted work finishes. Switching back On, or using a chat model there by name,
+cancels that release. A harness launched from Relay in
 Auto starts loading its first eligible model at launch, under the same rules.
 
 Context admission uses two text-token estimates rather than the UTF-8 byte upper
@@ -155,8 +157,8 @@ machine reports no selection (an older peer, or nothing loaded yet). It loads
 the selection with a non-forced load when nothing else is loaded. It never
 replaces a different loaded foreground model; it returns
 `manual_model_unavailable` (HTTP 409) naming both models. CPU services such as
-embeddings do not occupy the machine. An Off or offline machine refuses manual
-work as before. The host menu marks each machine's selection **Selected**.
+embeddings do not occupy the machine. An offline machine refuses manual
+work; an Off machine accepts it. The host menu marks each machine's selection **Selected**.
 Changing it affects every Manual harness on that machine; harness context
 windows written at connect time are not rewritten until the harness is routed
 again.

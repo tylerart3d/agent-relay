@@ -423,7 +423,7 @@ export function TrayMenu() {
   const runningModels = useMemo(() => {
     const models = new Set<string>();
     for (const host of fleet?.hosts ?? []) {
-      if (host.available === false || host.connection === "offline" || !host.loaded_model_id) continue;
+      if (host.connection === "offline" || !host.loaded_model_id) continue;
       const profile = host.models.find((model) => model.id === host.loaded_model_id);
       const servesText =
         profile?.kind === "text" &&
@@ -691,10 +691,10 @@ export function TrayMenu() {
                   ›
                 </span>
               </button>
-              <button className="host-availability" role="switch" aria-label={`${host.display_name} available for new work`}
+              <button className="host-availability" role="switch" aria-label={`${host.display_name} used by Auto`}
                 aria-checked={host.available !== false}
                 disabled={host.connection === "offline" || availabilityBusy !== null || (host.routing_version ?? 0) < 2}
-                title="Let current requests finish; block new work while off"
+                title="Off: Auto does not use this machine. Models you pick still load and run."
                 onClick={async () => {
                   setAvailabilityBusy(host.id);
                   try {

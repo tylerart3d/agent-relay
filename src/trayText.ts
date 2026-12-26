@@ -33,10 +33,12 @@ export function hostMemory(host: HostStatus): string | null {
 
 /** One plain line about what a machine is doing. */
 export function hostSummary(host: HostStatus): string {
-  if (host.available === false) {
-    return host.active_requests ? `Off for new work · finishing ${host.active_requests}` : "Off for new work";
-  }
   if (host.connection === "offline") return "Offline";
+  // Off only keeps Auto away; a model someone picked still runs here.
+  if (host.available === false) {
+    const names = runningModels(host);
+    return names.length ? `${names.join(" + ")} · off for Auto` : "Off for Auto";
+  }
   if (host.gpu_activity?.busy && Date.now() - host.gpu_activity.sampled_at_ms <= 90_000) {
     return "GPU busy with another app · Auto uses other machines";
   }

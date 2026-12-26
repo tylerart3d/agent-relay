@@ -18,16 +18,17 @@ Keep prompts short and avoid changing more than one routing dimension per step.
    harness pinned. Confirm their model lists expose the stable `agentrelay` alias.
 2. Send a short streamed prompt. Verify the loaded approved model wins over a
    preferred but cold model and the tray reports the actual last assignment.
-3. Turn that host Off during a reply. Confirm the reply finishes, the model stays
-   loaded, and the next Auto request uses the other eligible host. A pinned
-   request to the disabled host must fail clearly.
+3. Turn that host Off during a reply. Confirm the reply finishes, the model then
+   unloads, and the next Auto request uses the other eligible host. A pinned
+   request to the Off host must load its model and answer.
 4. Leave another model loaded on an approved host. Confirm Auto cannot replace
    it. Repeat with an unapproved tools model, insufficient context, and an image
    sent to a text-only model; none may be selected.
 5. Unload both approved models, then send one request. Confirm one idle host
    cold-starts, streaming is incremental, and cancellation releases the request.
 6. Switch a host Off remotely and restart its Relay app. Confirm Off persists.
-   Verify CLI force-load cannot bypass Off and the CLI cannot toggle it.
+   Verify a CLI load works while Off, the model stays loaded, and the CLI cannot
+   toggle the switch.
 7. Disconnect an upstream after its first tool delta. Confirm Relay reports the
    failure without replaying the request on another model.
 8. Test OpenCode GUI/CLI, Hermes GUI/CLI, OpenBot, Codex, Pi, Claude Code,

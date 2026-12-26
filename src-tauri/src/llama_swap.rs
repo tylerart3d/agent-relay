@@ -70,6 +70,9 @@ pub struct LlamaSwapSupervisor {
     /// Shared so a detached cold start can own the lock after its requester leaves.
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     availability_update: Mutex<()>,
+    /// Counts loads and requests that named a foreground model, so a pending
+    /// Off release never unloads a model someone chose after switching Off.
+    named_uses: AtomicU64,
     pub(crate) admissions: Arc<crate::admission::Admissions>,
     background_wait: Mutex<BackgroundWait>,
     /// True while the hold keep-alive loop runs.
@@ -175,6 +178,7 @@ impl LlamaSwapSupervisor {
             adopted: AtomicBool::new(false),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             availability_update: Mutex::new(()),
+            named_uses: AtomicU64::new(0),
             background_wait: Mutex::new(BackgroundWait::default()),
             hold_keepalive: std::sync::atomic::AtomicBool::new(false),
             telemetry,
@@ -285,13 +289,27 @@ impl LlamaSwapSupervisor {
         self.load_model_with_context(model_id, force, None).await
     }
 
+    fn note_named_use(&self, model_id: &str) {
+        let independent = self.local_host_status().is_ok_and(|host| {
+            host.models
+                .iter()
+                .any(|m| m.id == model_id && m.is_independent_service())
+        });
+        if !independent {
+            self.named_uses.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     /// After the machine is switched Off, free its memory once running work
     /// finishes. Nothing is cancelled. Returns false when the machine is switched
-    /// back On first, true once nothing is loaded.
+    /// back On or someone picks a model on it first, true once nothing is loaded.
     pub(crate) async fn release_when_off(self: Arc<Self>) -> Result<bool, String> {
         let deadline = Instant::now() + OFF_RELEASE_TIMEOUT;
+        let named_uses = self.named_uses.load(Ordering::SeqCst);
         loop {
-            if self.fleet.local_peer_status().available {
+            if self.fleet.local_peer_status().available
+                || self.named_uses.load(Ordering::SeqCst) != named_uses
+            {
                 return Ok(false);
             }
             if self.active_count() == 0 && self.admissions.is_idle() {
@@ -307,8 +325,8 @@ impl LlamaSwapSupervisor {
         }
     }
 
-    /// Switch the machine On or Off. Off also frees memory in the background
-    /// once running requests finish.
+    /// Switch Auto use of the machine On or Off. Off also frees memory in the
+    /// background once running requests finish. Named models still load and serve.
     pub(crate) async fn switch_availability(
         self: &Arc<Self>,
         available: bool,
@@ -735,8 +753,14 @@ impl LlamaSwapSupervisor {
         path: &str,
         auto: bool,
     ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), String> {
+        if !auto {
+            self.note_named_use(model_id);
+        }
         let guard = self.lifecycle.clone().lock_owned().await;
-        self.fleet.require_local_available()?;
+        // Off only keeps Auto away; a request that names its model is served.
+        if auto {
+            self.fleet.require_local_available()?;
+        }
         if auto
             && self
                 .local_host_status()?
@@ -998,6 +1022,7 @@ impl LlamaSwapSupervisor {
         context_window: Option<u32>,
     ) -> Result<ControlOutcome, String> {
         let started = Instant::now();
+        self.note_named_use(model_id);
         let _lifecycle_guard = self.lifecycle.lock().await;
         let result = self
             .load_model_inner(model_id, force, context_window, false)
@@ -1069,6 +1094,7 @@ impl LlamaSwapSupervisor {
         context_window: Option<u32>,
     ) -> Result<ControlOutcome, String> {
         let started = Instant::now();
+        self.note_named_use(model_id);
         let _guard = self.lifecycle.lock().await;
         self.sync_inventory().await?;
         let local = self.local_host_status()?;
@@ -1227,6 +1253,7 @@ impl LlamaSwapSupervisor {
         self: &Arc<Self>,
         model_id: &str,
     ) -> Result<(String, VoiceSessionLease), String> {
+        self.note_named_use(model_id);
         let _lock = self.lifecycle.lock().await;
         self.sync_inventory().await?;
         let profile = self
@@ -1269,7 +1296,6 @@ impl LlamaSwapSupervisor {
         context_window: Option<u32>,
         reload: bool,
     ) -> Result<ControlOutcome, String> {
-        self.fleet.require_local_available()?;
         let local = self.local_host_status()?;
         let profile = local.models.iter().find(|model| model.id == model_id);
         let Some(profile) = profile else {
@@ -3407,14 +3433,24 @@ mod tests {
             loaded.load(Ordering::SeqCst),
             "Switching off must not unload existing work"
         );
+        assert!(supervisor.reserve_auto("qwen").await.is_err());
         assert!(supervisor
-            .prepare_inference("qwen", "v1/chat/completions", false)
+            .prepare_inference("qwen", "v1/chat/completions", true)
             .await
             .is_err());
-        assert!(
-            supervisor.load_model("qwen", true).await.is_err(),
-            "Force must not bypass unavailable"
-        );
+        // A named model still serves, and still loads after an unload.
+        for cold in [false, true] {
+            loaded.store(!cold, Ordering::SeqCst);
+            supervisor.sync_inventory().await.unwrap();
+            drop(
+                supervisor
+                    .prepare_inference("qwen", "v1/chat/completions", false)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        supervisor.load_model("qwen", false).await.unwrap();
         let restored = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
         assert!(!restored.available);
         assert!(
@@ -3432,7 +3468,7 @@ mod tests {
         );
         assert_eq!(
             loads.load(Ordering::SeqCst),
-            1,
+            2,
             "Warm re-entry must not reload"
         );
         assert_eq!(
@@ -4584,6 +4620,19 @@ mod tests {
         supervisor.set_available(true).await.unwrap();
         assert!(!release.await.unwrap().unwrap());
         assert_eq!(unloads.load(Ordering::SeqCst), 0);
+
+        // Someone uses a model by name after Off: it stays loaded.
+        supervisor.set_available(false).await.unwrap();
+        let release = tokio::spawn(supervisor.clone().release_when_off());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        supervisor.note_named_use("chat");
+        supervisor.inflight.write().unwrap().clear();
+        assert!(!release.await.unwrap().unwrap());
+        assert_eq!(unloads.load(Ordering::SeqCst), 0);
+        supervisor.inflight.write().unwrap().push(InflightRequest {
+            id: "running".into(),
+            model: "chat".into(),
+        });
 
         // Off with running work: the model unloads once the request finishes.
         supervisor.set_available(false).await.unwrap();

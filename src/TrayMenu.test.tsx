@@ -59,7 +59,7 @@ it("shows automatic GPU avoidance without flipping the operator switch", async (
   });
   render(<TrayMenu />);
   expect(await screen.findByText("GPU busy with another app · Auto uses other machines")).toBeTruthy();
-  expect(screen.getByRole("switch", {name:"WORKSTATION available for new work"}).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("switch", {name:"WORKSTATION used by Auto"}).getAttribute("aria-checked")).toBe("true");
   expect(tauri.invoke.mock.calls.some(([command]) => command === "set_host_availability")).toBe(false);
 });
 
@@ -80,7 +80,7 @@ it("turns a machine off remotely without unloading it and reports failure in a n
     return previous(command, args);
   });
   render(<TrayMenu />);
-  const toggle = await screen.findByRole("switch", { name: "M1 Pro available for new work" });
+  const toggle = await screen.findByRole("switch", { name: "M1 Pro used by Auto" });
   await user.click(toggle);
   await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
   expect(tauri.invoke).toHaveBeenCalledWith("set_host_availability", {hostId:"m1-pro", available:false});
@@ -373,7 +373,8 @@ describe("hostSummary", () => {
     expect(hostSummary(released)).toBe(name);
     const side = { ...released, models: [...host.models, testModel("docling", "Granite Docling")], loaded_models: [host.loaded_model_id!, "docling"] };
     expect(hostSummary(side)).toBe(`${name} + Granite Docling`);
-    expect(hostSummary({ ...side, available: false })).toBe("Off for new work");
+    expect(hostSummary({ ...side, available: false })).toBe(`${name} + Granite Docling · off for Auto`);
+    expect(hostSummary({ ...side, available: false, loaded_models: [], loaded_model_id: null })).toBe("Off for Auto");
   });
 });
 

@@ -147,11 +147,12 @@ impl FleetService {
         }
     }
 
+    /// The On/Off switch only governs Auto. Named models load and serve while Off.
     pub(crate) fn require_local_available(&self) -> Result<(), String> {
         if self.local_peer_status().available {
             Ok(())
         } else {
-            Err("This machine is unavailable for new work. Turn it on in Agent Relay.".into())
+            Err("This machine is Off for Auto. Turn it on in Agent Relay.".into())
         }
     }
 

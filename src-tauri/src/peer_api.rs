@@ -259,8 +259,11 @@ async fn proxy_request(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    if let Err(error) = state.fleet.require_local_available() {
-        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+    // Off keeps Auto away; a request that names its model is served.
+    if headers.contains_key("x-agentrelay-auto") {
+        if let Err(error) = state.fleet.require_local_available() {
+            return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+        }
     }
     let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
         Ok(bytes) => bytes.to_vec(),
@@ -365,9 +368,6 @@ async fn proxy_comfy_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(error) = state.fleet.require_local_available() {
-        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
-    }
     if !fleet_proxy::comfy_path_allowed(&path, &method) {
         return (
             StatusCode::NOT_FOUND,
@@ -435,9 +435,6 @@ async fn proxy_worker_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(error) = state.fleet.require_local_available() {
-        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
-    }
     if !fleet_proxy::worker_path_allowed(&path, &method) {
         return (
             StatusCode::NOT_FOUND,

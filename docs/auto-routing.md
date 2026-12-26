@@ -195,10 +195,14 @@ without a valid sample. The manual Off switch is the reliable exclusion if
 hardware counters are unavailable. macOS peers can consume the Windows hint,
 but do not currently collect their own GPU-utilization counters.
 
-The **On/Off** switch beside each host persists on that host. Off blocks new
-inference and model loads, including forced CLI loads. Already admitted work
-finishes normally; once it has, the host unloads its models to free memory.
-Nothing is cancelled. Switching back On before then keeps the model loaded. A second Relay GUI can change the switch remotely. There is no
+The **On/Off** switch beside each host persists on that host. Off means
+Auto does not use the machine: it loads nothing there, does not use a model that is
+already loaded, and does not borrow it. The shared voice address also skips it. A model
+picked by name or loaded by hand still loads and serves, from the tray, a Manual
+harness, a `host/model` request, or the CLI. Admitted work finishes normally; once it
+has, the host unloads its models to free memory. Nothing is cancelled. Switching back
+On, or using a chat model there by name, before then keeps it loaded. A peer older than
+2.19.0 still refuses all new work while Off. A second Relay GUI can change the switch remotely. There is no
 availability mutation in `agentrelayctl` or the loopback management API.
 
 This is an operator workflow boundary, not authorization against malicious code:
