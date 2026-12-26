@@ -7,7 +7,11 @@ force, which loses them. This adapter asks llama-server to stop first.
 cmdStop must run `llama_disk.py stop --cache-dir DIR --pid ${PID}`. A forced kill of
 this process ends llama-server too, through a kill-on-close job object.
 
-llama-swap talks to llama-server directly. Each load and unload writes its outcome,
+With `--dsv41-slots-gb N` the command is Strata's server with its dsv41 (DeepSeek)
+engine instead. That engine writes its conversation slots when it is told to quit,
+which the same stop signal leads to.
+
+llama-swap talks to the server directly. Each load and unload writes its outcome,
 and nothing else, for Agent Relay to show.
 """
 import argparse
@@ -23,22 +27,35 @@ from llama_cache import emit, flag_value  # noqa: E402
 import strata_cache  # noqa: E402  (shared Windows helpers)
 
 
-def validate_command(command: list, cache_dir: str) -> None:
+def validate_command(command: list, cache_dir: str, slots_gb: int = 0) -> None:
     if not command or not Path(command[0]).is_absolute():
-        raise ValueError("An absolute llama-server path is required after --")
+        raise ValueError("An absolute server path is required after --")
     if flag_value(command, "--host") != "127.0.0.1":
         raise ValueError("Native command must contain exactly --host 127.0.0.1")
+    if Path(cache_dir).is_symlink():
+        raise ValueError("Cache directory must not be a link")
+    if slots_gb:
+        return
     if flag_value(command, "--cache-disk") != "{cache_dir}":
         raise ValueError("Native command must contain exactly --cache-disk {cache_dir}")
     if not (flag_value(command, "--cache-disk-max-size") or "").isdigit():
         raise ValueError("Native command must limit --cache-disk-max-size (MiB)")
-    if Path(cache_dir).is_symlink():
-        raise ValueError("Cache directory must not be a link")
+
+
+def slot_environment(root: Path, slots_gb: int, days: float) -> dict:
+    """Strata 0.2.43's own names for the dsv41 engine's slots. They are undocumented."""
+    return {"STRATA_DS4_SLOT_DIR": str(root), "STRATA_DS4_SLOT_GB": str(slots_gb),
+            "STRATA_DS4_SLOT_DAYS": str(max(1, round(days))),
+            "STRATA_DS4_SLOT_KEEP": "4", "STRATA_DS4_SLOT_MIN": "4096"}
+
+
+def files(root: Path) -> list:
+    return [path for pattern in ("*.cache", "slot-*.bin", "slot-*.meta") for path in root.glob(pattern)]
 
 
 def entries(root: Path) -> dict:
     found = {}
-    for path in root.glob("*.cache"):
+    for path in files(root):
         try:
             stat = path.stat()
             found[path.name] = (stat.st_size, stat.st_mtime_ns)
@@ -50,7 +67,7 @@ def entries(root: Path) -> dict:
 def prune(root: Path, days: float) -> None:
     """Remove conversations not written for `days`. Only while no server runs."""
     limit = time.time() - days * 86400
-    for path in root.glob("*.cache"):
+    for path in files(root):
         try:
             if path.stat().st_mtime < limit:
                 path.unlink()
@@ -73,7 +90,7 @@ def ensure_console() -> None:
 
 def serve(args) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    validate_command(command, args.cache_dir)
+    validate_command(command, args.cache_dir, args.dsv41_slots_gb)
     root = Path(args.cache_dir)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = root.resolve()
@@ -83,7 +100,10 @@ def serve(args) -> int:
     stop_file = root / f"stop-{os.getpid()}"
     stop_file.unlink(missing_ok=True)
     before = entries(root)
-    child = subprocess.Popen([part.replace("{cache_dir}", str(root)) for part in command],
+    environment = dict(os.environ)
+    if args.dsv41_slots_gb:
+        environment.update(slot_environment(root, args.dsv41_slots_gb, args.max_age_days))
+    child = subprocess.Popen([part.replace("{cache_dir}", str(root)) for part in command], env=environment,
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
     try:
         while not stop_file.exists():
@@ -91,7 +111,7 @@ def serve(args) -> int:
                 return child.returncode or 1
             time.sleep(0.2)
         began = time.monotonic()
-        # llama-server writes its conversations, busy or not, then exits.
+        # The server writes its conversations, then exits.
         child.send_signal(signal.CTRL_BREAK_EVENT)
         try:
             child.wait(args.stop_timeout)
@@ -119,6 +139,7 @@ def main() -> None:
     run.add_argument("--model-id")
     run.add_argument("--max-age-days", type=float, default=10)
     run.add_argument("--stop-timeout", type=float, default=20)
+    run.add_argument("--dsv41-slots-gb", type=int, default=0)
     run.add_argument("command", nargs=argparse.REMAINDER)
     end = actions.add_parser("stop")
     end.add_argument("--cache-dir", required=True)

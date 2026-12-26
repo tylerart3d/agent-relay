@@ -251,7 +251,7 @@ A new chat profile should save its conversation on unload. Use what its engine o
 | llama.cpp with `--cache-disk`, Windows | `llama_disk.py` |
 | llama.cpp with `--cache-disk`, macOS | The flags alone, no adapter |
 | llama.cpp without it, macOS | `llama_cache.py` |
-| Strata `dsv41` (DeepSeek V4.1) | The engine has its own disk slots (`STRATA_DS4_SLOT_*`); not tested |
+| Strata `dsv41` (DeepSeek V4.1), Windows | `llama_disk.py --dsv41-slots-gb` |
 | Strata `nemochonk` (Mistral 5 Nano, 0.1.94) | None found; it keeps conversations in RAM only |
 
 Before enabling a profile, check cached tokens in a request after a real unload and
@@ -273,6 +273,18 @@ With `--cache-ram` below the conversation's size nothing was saved.
 b13692: after an unload and load, the next turn of a 21,000-token conversation read 11
 tokens in 0.3 s. The first read had taken 91 s. Its file was 456 MB and the unload took
 0.9 s. File sizes at 6,300 and 21,000 tokens suggest about 1.7 GB for a full 128K.
+
+Tested on WORKSTATION through Relay: a first turn, a second turn, a short request from
+another client, an unload, a load, then the next turn.
+
+| Model | Conversation | Next turn after the reload | Saved file |
+| --- | --- | --- | --- |
+| Qwen4, Strata, `--snapshot-idle 3` | 22,537 tokens | read 21 tokens, 0.5 s | 423 MB |
+| Hy4.1, llama.cpp b13689 | 18,547 tokens | read 25 tokens, 10.9 s (first turn 44 s) | 239 MB |
+| DeepSeek V4.1, Strata 0.2.43 | 12,653 tokens | read 14 tokens | 23 MB |
+
+The DeepSeek engine keeps slots in RAM and writes them only when it is told to quit. A
+forced kill loses them. Without `STRATA_DS4_SLOT_KEEP` it keeps none.
 
 Relay waits up to 25 seconds for an unload, so a large save does not report a failure.
 

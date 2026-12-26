@@ -187,6 +187,11 @@ Ctrl+Break and waits instead. It needs no probe, runtime hash or slot settings.
   needs no adapter there. Create the directory first, with mode 700. Linux should
   behave the same; it is not tested.
 
+For Strata's dsv41 engine (DeepSeek), add `--dsv41-slots-gb 20` before `--` and give
+Strata's normal server command after it. The adapter sets the engine's slot variables,
+and Strata tells the engine to quit on the same stop signal. The variables are
+undocumented, so check them again after a Strata update.
+
 ```text
 python runtime-cache/test_llama_disk.py
 ```

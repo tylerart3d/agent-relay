@@ -18,11 +18,15 @@ root = sys.argv[sys.argv.index("--cache-disk") + 1]
 mode = os.environ.get("FAKE_MODE", "save")
 stop = []
 signal.signal(signal.SIGBREAK, lambda *_: stop.append(1))
+if mode == "slots":
+    assert os.environ["STRATA_DS4_SLOT_DIR"] == root and os.environ["STRATA_DS4_SLOT_GB"] == "20"
 open(os.path.join(root, "server.pid"), "w").write(str(os.getpid()))
 while not stop or mode == "hang":
     time.sleep(0.05)
 if mode == "save":
     open(os.path.join(root, "talk.cache"), "wb").write(b"state")
+if mode == "slots":
+    open(os.path.join(root, "slot-1.bin"), "wb").write(b"state")
 '''
 
 
@@ -35,6 +39,14 @@ class CommandTests(unittest.TestCase):
                     [x.replace("{cache_dir}", "elsewhere") for x in good], good[:-1] + ["-1"]):
             with self.assertRaises(ValueError):
                 llama_disk.validate_command(bad, "unused")
+
+    def test_strata_slots_need_no_llama_flags_but_stay_on_loopback(self):
+        good = [str(Path(__file__).resolve()), "--host", "127.0.0.1"]
+        llama_disk.validate_command(good, "unused", 20)
+        with self.assertRaises(ValueError):
+            llama_disk.validate_command(good, "unused")
+        with self.assertRaises(ValueError):
+            llama_disk.validate_command(good[:-1] + ["0.0.0.0"], "unused", 20)
 
     def test_old_conversations_are_removed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -99,6 +111,10 @@ class LifecycleTests(unittest.TestCase):
                 self.assertTrue((self.cache / "talk.cache").exists())
                 self.assertFalse(self.alive(pid))
                 self.process.stdout.close()
+
+    def test_a_strata_slot_counts_as_saved(self):
+        self.start(mode="slots", extra=("--dsv41-slots-gb", "20"))
+        self.assertEqual(self.stop(), "saved")
 
     def test_nothing_to_save_is_reported(self):
         self.start(mode="empty")
