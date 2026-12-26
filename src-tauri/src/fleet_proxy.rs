@@ -386,20 +386,6 @@ async fn comfy_proxy_request(
             format!("unknown fleet host: {host_id}"),
         );
     };
-    if !host.available {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unavailable",
-            "This machine is unavailable for new work",
-        );
-    }
-    if !host.available {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unavailable",
-            "This machine is unavailable for new work",
-        );
-    }
     if host.connection == ConnectionState::Offline {
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -494,13 +480,6 @@ async fn worker_proxy_request(
             format!("unknown fleet host: {host_id}"),
         );
     };
-    if !host.available {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unavailable",
-            "This machine is unavailable for new work",
-        );
-    }
     if host.connection == ConnectionState::Offline {
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -668,13 +647,6 @@ async fn fleet_load_model(
             format!("unknown fleet host: {}", request.host_id),
         );
     };
-    if !host.available {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unavailable",
-            "This machine is unavailable for new work",
-        );
-    }
     if host.connection == ConnectionState::Offline {
         return management_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1297,8 +1269,7 @@ async fn client_models(State(state): State<ProxyState>, Path(client): Path<Strin
                 .iter()
                 .find(|host| host.id == host_id)
                 .map(|host| {
-                    host.available
-                        && host.connection != ConnectionState::Offline
+                    host.connection != ConnectionState::Offline
                         && host.loaded_model_id.as_deref() == Some(model_id)
                 })
         })
@@ -1794,13 +1765,6 @@ async fn proxy_target_request(
             format!("unknown fleet host: {host_id}"),
         );
     };
-    if !host.available {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_unavailable",
-            "This machine is unavailable for new work",
-        );
-    }
     if host.connection == ConnectionState::Offline {
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2570,7 +2534,6 @@ async fn local_upstream_endpoint(
     model_id: &str,
     path_and_query: &str,
 ) -> Result<String, String> {
-    state.fleet.require_local_available()?;
     if let Some(endpoint) = state
         .llama_swap
         .ready_upstream_endpoint(model_id, path_and_query)

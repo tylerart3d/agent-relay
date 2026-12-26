@@ -669,8 +669,7 @@ export function ModelMenu() {
       (draftTarget === "auto" ||
         (Boolean(selectedProfile) &&
           draftHost !== null &&
-          draftHost.connection !== "offline" &&
-          draftHost.available !== false));
+          draftHost.connection !== "offline"));
     return (
       <main className={shellClass} ref={shellRef}>
         <header className="model-menu-header connector-header">
@@ -714,7 +713,6 @@ export function ModelMenu() {
           )}
           {machines.map(({ host: machine, models, current: saved }) => {
             const online = machine.connection !== "offline";
-            const usable = online && machine.available !== false;
             const chosen = !showAuto && selectedHostId === machine.id;
             // A launch draft's model becomes the machine's selection when it launches.
             const current = (launches && chosen && selectedProfile) || saved;
@@ -725,14 +723,14 @@ export function ModelMenu() {
               <section className="connector-machine" key={machine.id} aria-label={machine.display_name}>
                 <h3>
                   {machine.display_name}
-                  <small>{!online ? "Offline" : machine.available === false ? "Off" : ""}</small>
+                  <small>{!online ? "Offline" : machine.available === false ? "Off for Auto" : ""}</small>
                 </h3>
                 <button
                   aria-label={`${machine.display_name}: ${current?.display_name ?? "no model selected"}${
                     running ? ", running" : ""
                   }${chosen ? `, ${launches ? "selected" : "routed"}` : ""}`}
                   className={`model-option machine-option ${running ? "running" : ""} ${chosen ? "client-selected" : ""}`}
-                  disabled={connectorBusy || !usable || current === null}
+                  disabled={connectorBusy || !online || current === null}
                   role="menuitem"
                   onClick={() => {
                     if (!current) return;
@@ -763,7 +761,7 @@ export function ModelMenu() {
                 <button
                   aria-expanded={expanded}
                   className="machine-change"
-                  disabled={connectorBusy || !usable}
+                  disabled={connectorBusy || !online}
                   onClick={() => setExpandedMachine(expanded ? null : machine.id)}
                 >
                   {expanded ? "Hide models" : current ? "Change model" : "Choose a model"}
@@ -785,7 +783,7 @@ export function ModelMenu() {
                             modelRunning ? ", running" : ""
                           }${picked ? ", selected" : ""}`}
                           className={`model-option ${modelRunning ? "running" : ""} ${picked ? "machine-selected" : ""}`}
-                          disabled={connectorBusy || !usable}
+                          disabled={connectorBusy || !online}
                           key={qualified}
                           role="menuitem"
                           onClick={() => {
@@ -911,7 +909,6 @@ export function ModelMenu() {
   }
 
   const online = host.connection !== "offline";
-  const available = host.available !== false;
   const localHost = host.id === fleet?.local_host_id;
   const stopped = host.llama_swap.state === "stopped";
 
@@ -959,7 +956,7 @@ export function ModelMenu() {
               } ${
                 selected ? "machine-selected" : ""
               }`}
-              disabled={!available || (voice ? !online : disabled) || actionBusy || pendingAction !== null}
+              disabled={(voice ? !online : disabled) || actionBusy || pendingAction !== null}
               key={model.id}
               role="menuitem"
               onClick={async () => {

@@ -217,6 +217,32 @@ describe("ModelMenu controls", () => {
     expect(within(section).getByText(/also changes the model for OpenBot/)).toBeTruthy();
   });
 
+  it("lets a person pick and load models on a machine that is off for Auto", async () => {
+    const fleet = testFleet();
+    fleet.hosts.find((host) => host.id === "m1-pro")!.available = false;
+    const original = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) =>
+      command === "get_fleet_snapshot" ? structuredClone(fleet) : original(command, args));
+    const user = userEvent.setup();
+    render(<ModelMenu />);
+    await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
+    openModelMenu("connector:opencode", 26);
+
+    const section = await screen.findByRole("region", { name: "M1 Pro" });
+    expect(within(section).getByText("Off for Auto")).toBeTruthy();
+    await pickMachineModel(user, "M1 Pro", /M1 Running on M1 Pro/);
+    await waitFor(() =>
+      expect(tauri.invoke).toHaveBeenCalledWith("connect_opencode_model", {
+        hostId: "m1-pro",
+        modelId: "m1-running",
+      }),
+    );
+
+    openModelMenu("m1-pro", 27);
+    const model = await screen.findByRole("menuitem", { name: /^M1 Running/ });
+    expect((model as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("switches the OpenCode route without restarting the desktop app", async () => {
     const user = userEvent.setup();
     render(<ModelMenu />);
