@@ -149,6 +149,47 @@ refused save is reported as `failed`; a refused restore is retried for `--restor
 KV_CACHE_PROBE=/path/to/kv-cache-probe.exe python runtime-cache/test_strata_cache.py
 ```
 
+When the model is shared with a client whose requests replace the conversation (recall
+on the bots' model), add `--snapshot-idle 3`. The adapter then also saves a
+conversation once it has been idle for three seconds, and an unload after a short
+request keeps that snapshot. Raise `--min-tokens` above the other client's usual
+prompt size, because the newest saved conversation is the one restored. Each save
+writes the whole state, about 1 GB at 64K tokens.
+
+Strata may set its free-memory floor for Qwen4 from the PC's RAM (8,192 MiB on 96 GB) and
+then refuse restores with the model loaded. `--conversation-cache-min-free-mib 2560`
+in the config's `args` sets the engine's own default instead.
+
+## llama.cpp on Windows
+
+`llama_disk.py` uses llama-server's own disk prompt cache (`--cache-disk`, experimental,
+tested with b13689). llama-server writes every conversation it holds when it stops
+cleanly, and a later request loads the one that matches, so more than one conversation
+survives an unload. llama-swap ends Windows processes by force; the adapter sends
+Ctrl+Break and waits instead. It needs no probe, runtime hash or slot settings.
+
+```yaml
+    cmd: >-
+      "PYTHON" "llama_disk.py" serve --cache-dir "PRIVATE_DIR" --model-id ${MODEL_ID} --
+      "llama-server.exe" --model "MODEL.gguf" --host 127.0.0.1 --port ${PORT}
+      --cache-ram 4096 --cache-disk {cache_dir} --cache-disk-max-size 20000
+    cmdStop: >-
+      "PYTHON" "llama_disk.py" stop --cache-dir "PRIVATE_DIR" --pid ${PID}
+    unloadTimeout: 25
+```
+
+- Copy `llama_cache.py` and `strata_cache.py` beside it.
+- `--cache-ram` must be larger than the largest conversation. llama-server skips a
+  bigger one with only a log line, and nothing is saved.
+- Use a directory of its own per profile. `--cache-disk-max-size` (MiB) is required;
+  the oldest files go first. Files not written for ten days are removed at load.
+- On macOS and Linux llama-swap already stops llama-server with SIGTERM, so
+  `--cache-disk` should need no adapter there. That is not tested yet.
+
+```text
+python runtime-cache/test_llama_disk.py
+```
+
 ## Rollback and limits
 
 Pause requests and unload normally, restore the original native model command,

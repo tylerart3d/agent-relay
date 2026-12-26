@@ -260,6 +260,30 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("cache_off", self.stop(process))
         self.assertEqual(self.outcome(), ("off", "off"))
 
+    def test_an_idle_conversation_survives_a_later_short_request(self):
+        process, _ = self.start(extra=("--snapshot-idle", "1"))
+        self.prompt(9000)
+        deadline = time.monotonic() + 10
+        while not list(self.cache.glob("*.bin")) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.prompt(700)
+        time.sleep(2.5)
+        # Saved once while live; the short request neither saved nor replaced it.
+        self.assertEqual(self.stop(process), ["ready", "saved", "save_skipped_busy_or_short"])
+        self.assertEqual(self.outcome()[1], "kept")
+        process, health = self.start(extra=("--snapshot-idle", "1"))
+        self.assertEqual(health["held"], 9002)
+        self.stop(process)
+
+    def test_without_the_idle_option_a_short_request_replaces_the_conversation(self):
+        process, _ = self.start()
+        self.prompt(9000)
+        time.sleep(2)
+        self.prompt(700)
+        self.assertEqual(self.stop(process), ["ready", "save_skipped_busy_or_short"])
+        self.assertEqual(self.outcome()[1], "skipped")
+
     @unittest.skipUnless(os.name == "nt", "POSIX relies on llama-swap's process group")
     def test_forced_kill_ends_the_server(self):
         process, health = self.start()

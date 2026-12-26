@@ -302,9 +302,24 @@ def serve(args) -> int:
         end_tree(child)
         raise TimeoutError("Strata did not become ready")
 
+    def save():
+        """Save the live conversation if it is idle and long enough; None when it is not."""
+        slots = read_json(endpoint, "/slots", timeout=1)
+        if (len(slots) != 1 or slots[0]["is_processing"]
+                or (slots[0].get("n_prompt_tokens") or 0) < args.min_tokens):
+            return None
+        began = time.monotonic()
+        snapshot = run_probe(args, "save", endpoint, fingerprint, args.save_timeout)["snapshot"]
+        emit("saved", tokens=snapshot["tokens"], bytes=snapshot["bytes"],
+             ms=round((time.monotonic() - began) * 1000))
+        return snapshot
+
     child = proxy = None
     candidates = []
     restored = False
+    # Tokens last seen in an idle slot and since when; whether this run saved one.
+    seen, idle_since, saved_live = 0, 0.0, False
+    watch = args.snapshot_idle > 0
     try:
         if fingerprint:
             try:
@@ -360,7 +375,7 @@ def serve(args) -> int:
             record(args.model_id, restore="off")
         elif not candidates:
             record(args.model_id, restore="none")
-        pruned = time.monotonic()
+        pruned = polled = time.monotonic()
         while not stopping():
             if child.poll() is not None:
                 raise RuntimeError("Strata exited")
@@ -370,6 +385,27 @@ def serve(args) -> int:
                     run_probe(args, "prune", endpoint, fingerprint, 30)
                 except Exception:
                     emit("prune_failed")
+            if fingerprint and watch and time.monotonic() - polled >= 1:
+                polled = time.monotonic()
+                try:
+                    slots = read_json(endpoint, "/slots", timeout=1)
+                    idle = len(slots) == 1 and not slots[0]["is_processing"]
+                    tokens = (slots[0].get("n_prompt_tokens") or 0) if idle else 0
+                except Exception:
+                    tokens = 0
+                if tokens < args.min_tokens or tokens != seen:
+                    seen, idle_since = tokens, polled
+                elif polled - idle_since >= args.snapshot_idle:
+                    # Another client's short request would replace this conversation, and
+                    # unload saves only what is live. Strata clears its count on a save,
+                    # so each conversation state is written once.
+                    try:
+                        saved_live = save() is not None or saved_live
+                        seen = 0
+                    except Exception:
+                        # A pending write can only be recovered after Strata ends.
+                        emit("live_save_failed")
+                        watch = False
             stopped.wait(0.2)
         # Close admission and every open connection before inspecting the slot.
         proxy.shutdown()
@@ -378,20 +414,15 @@ def serve(args) -> int:
         proxy = None
         if fingerprint:
             try:
-                slots = read_json(endpoint, "/slots", timeout=1)
-                if (len(slots) == 1 and not slots[0]["is_processing"]
-                        and slots[0].get("n_prompt_tokens", 0) >= args.min_tokens):
-                    began = time.monotonic()
-                    result = run_probe(args, "save", endpoint, fingerprint, args.save_timeout)
+                if save():
                     record(args.model_id, save="saved")
-                    emit("saved", tokens=result["snapshot"]["tokens"], bytes=result["snapshot"]["bytes"],
-                         ms=round((time.monotonic() - began) * 1000))
                 else:
                     emit("save_skipped_busy_or_short")
                     # Nothing was asked since a restore: that snapshot is still current.
+                    slots = read_json(endpoint, "/slots", timeout=1)
                     untouched = (restored and len(slots) == 1 and not slots[0]["is_processing"]
                                  and not slots[0].get("n_prompt_tokens", 0))
-                    record(args.model_id, save="kept" if untouched else "skipped")
+                    record(args.model_id, save="kept" if untouched or saved_live else "skipped")
             except Exception:
                 # The pending write is recovered at the next start, after Strata ends.
                 emit("save_failed_or_deadline_exceeded")
@@ -430,6 +461,9 @@ def main() -> None:
     run.add_argument("--save-timeout", type=float, default=6)
     # A short side prompt must not replace the snapshot of a long conversation.
     run.add_argument("--min-tokens", type=int, default=4096)
+    # Also save a conversation once it has been idle this many seconds (0: only at
+    # unload). For a model shared with a client whose requests replace it.
+    run.add_argument("--snapshot-idle", type=float, default=0)
     run.add_argument("command", nargs=argparse.REMAINDER)
     end = actions.add_parser("stop")
     end.add_argument("--cache-dir", required=True)

@@ -8,6 +8,8 @@ Operational telemetry is stored locally in SQLite through `src-tauri/src/telemet
 
 The app targets Windows x64 and macOS Apple Silicon. Do not bundle Ollama, vLLM, ComfyUI, or model files; integrate installed runtimes through adapters and keep host-specific profiles external and read-only. Never commit models, credentials, logs, generated bundles, or machine-specific paths.
 
+Give every new chat model profile a saved conversation cache, so an idle unload does not lose the conversation. [The cache guide](docs/persistent-kv-cache.md) lists the method for each engine. Say so when an engine cannot do it.
+
 ## Build, Test, and Development Commands
 
 ```powershell
