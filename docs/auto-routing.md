@@ -130,7 +130,8 @@ Affinity is a preference, not a guarantee that two bots always use separate host
 a multi-slot host may accept both, or only one approved host may be available.
 
 When all eligible capacity is reserved, requests wait up to 30 seconds, retrying
-admission every 500 ms. The bounded queue holds at most 64 requests per initiating
+admission every 500 ms. A machine that is too slow to accept the connection counts
+as busy here, so its requests wait too. The bounded queue holds at most 64 requests per initiating
 Relay. The tray shows **Waiting for a free model · N queued**; loopback
 `GET /api/v1/routing/waiting` exposes only aggregate counts by client. Saturation
 returns HTTP 429 `models_busy` with `Retry-After: 5`; a full queue returns
