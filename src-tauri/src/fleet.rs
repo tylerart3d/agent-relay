@@ -30,6 +30,9 @@ pub const LEND_ROUTING_VERSION: u8 = 6;
 pub const PEER_HARNESS_TIMEOUT: Duration = Duration::from_secs(26 * 60);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a peer that was online may miss status checks by timing out before it
+/// counts as offline. A machine under full load can take seconds to answer.
+const SLOW_PEER_GRACE: Duration = Duration::from_secs(10);
 const MAX_CONTROL_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub struct FleetService {
@@ -41,6 +44,8 @@ pub struct FleetService {
     discovered_hosts: RwLock<Vec<HostConfig>>,
     discovered_hosts_path: PathBuf,
     last_discovery: Mutex<Option<Instant>>,
+    /// When each peer's current run of timed-out status checks began.
+    slow_since: Mutex<HashMap<String, Instant>>,
     /// Tailnet name -> Tailscale IPv4, refreshed with discovery.
     tailscale_names: RwLock<HashMap<String, std::net::Ipv4Addr>>,
     throughput_history: Mutex<HashMap<String, VecDeque<ThroughputSample>>>,
@@ -189,7 +194,14 @@ impl FleetService {
             .timeout(PEER_LOAD_TIMEOUT)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                // Nothing was sent yet, so the caller may try again shortly.
+                if e.is_connect() && e.is_timeout() {
+                    "capacity_busy: the machine is slow to answer".into()
+                } else {
+                    e.to_string()
+                }
+            })?;
         let success = response.status().is_success();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
@@ -295,6 +307,7 @@ impl FleetService {
         };
 
         Ok(Self {
+            slow_since: Mutex::new(HashMap::new()),
             route_choices: Mutex::new(HashMap::new()),
             routing_waiting: Arc::default(),
             client_limits: Arc::default(),
@@ -422,7 +435,9 @@ impl FleetService {
         let fleet_active = snapshot
             .hosts
             .iter()
-            .any(|host| host.loaded_model_id.is_some() || host.active_requests > 0);
+            .any(|host| host.loaded_model_id.is_some() || host.active_requests > 0)
+            // Settle quickly whether a slow peer is really gone.
+            || !self.slow_since.lock().expect("slow peers poisoned").is_empty();
         adaptive_poll_interval(self.poll_interval(), fleet_active, control_surface_visible)
     }
 
@@ -1065,25 +1080,49 @@ impl FleetService {
         );
         let cached = previous.hosts.iter().find(|status| status.id == host.id);
 
-        match self.client.get(&endpoint).send().await {
+        let answer = match self.client.get(&endpoint).send().await {
             Ok(response) => match response.error_for_status() {
-                Ok(response) => match response.json::<PeerStatusResponse>().await {
-                    Ok(peer) if peer.host_id == host.id => online_status(host, peer),
-                    Ok(peer) => offline_status(
-                        host,
-                        cached,
-                        format!("peer identified itself as {}", peer.host_id),
-                    ),
-                    Err(error) => {
-                        offline_status(host, cached, format!("invalid peer response: {error}"))
-                    }
-                },
-                Err(error) => {
-                    offline_status(host, cached, format!("peer returned an error: {error}"))
-                }
+                Ok(response) => response.json::<PeerStatusResponse>().await,
+                Err(error) => Err(error),
             },
+            Err(error) => Err(error),
+        };
+        if let Some(status) = self.tolerate_slow_peer(cached, &answer) {
+            return status;
+        }
+        match answer {
+            Ok(peer) if peer.host_id == host.id => online_status(host, peer),
+            Ok(peer) => offline_status(
+                host,
+                cached,
+                format!("peer identified itself as {}", peer.host_id),
+            ),
             Err(error) => offline_status(host, cached, format!("peer unavailable: {error}")),
         }
+    }
+
+    /// The last known status for an online peer whose check timed out, until its
+    /// checks have been timing out for `SLOW_PEER_GRACE`. Other failures count at once.
+    fn tolerate_slow_peer(
+        &self,
+        cached: Option<&HostStatus>,
+        answer: &Result<PeerStatusResponse, reqwest::Error>,
+    ) -> Option<HostStatus> {
+        let cached = cached?;
+        let mut slow = self.slow_since.lock().expect("slow peers poisoned");
+        let timed_out = answer.as_ref().is_err_and(reqwest::Error::is_timeout);
+        if !timed_out || cached.connection != ConnectionState::Online {
+            slow.remove(&cached.id);
+            return None;
+        }
+        let since = *slow.entry(cached.id.clone()).or_insert_with(Instant::now);
+        if since.elapsed() >= SLOW_PEER_GRACE {
+            slow.remove(&cached.id);
+            return None;
+        }
+        let mut status = cached.clone();
+        status.error = Some("slow to answer the last status check".into());
+        Some(status)
     }
 }
 
@@ -1397,6 +1436,69 @@ mod tests {
             aggregate_overlapping_throughput(&history, current),
             (35.0, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn slow_peer_stays_online_for_a_grace_period() {
+        // Accepts connections (the listen backlog) and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = FleetConfig::defaults("test");
+        let mut peer = host();
+        peer.address = "127.0.0.1".into();
+        config.peer_api_port = listener.local_addr().unwrap().port();
+        config.request_timeout_ms = 100;
+        config.hosts.push(peer.clone());
+        let fleet = FleetService::new(config, PathBuf::from("config")).unwrap();
+        let mut before = fleet.snapshot();
+        let cached = before.hosts.iter_mut().find(|h| h.id == peer.id).unwrap();
+        cached.connection = ConnectionState::Online;
+        cached.last_seen_at_ms = Some(42);
+
+        let slow = fleet.poll_peer(&peer, &before).await;
+        assert_eq!(slow.connection, ConnectionState::Online);
+        assert_eq!(slow.last_seen_at_ms, Some(42));
+        assert!(slow.error.unwrap().contains("slow to answer"));
+        assert_eq!(
+            fleet.adaptive_poll_interval(false),
+            fleet.poll_interval(),
+            "a slow peer is checked again soon"
+        );
+
+        // Still silent once the grace period is over.
+        *fleet.slow_since.lock().unwrap().get_mut(&peer.id).unwrap() =
+            Instant::now() - SLOW_PEER_GRACE;
+        let gone = fleet.poll_peer(&peer, &before).await;
+        assert_eq!(gone.connection, ConnectionState::Offline);
+        assert!(fleet.slow_since.lock().unwrap().is_empty());
+
+        // An offline peer does not come back by timing out.
+        let mut offline = before.clone();
+        for h in &mut offline.hosts {
+            h.connection = ConnectionState::Offline;
+        }
+        let still = fleet.poll_peer(&peer, &offline).await;
+        assert_eq!(still.connection, ConnectionState::Offline);
+    }
+
+    #[tokio::test]
+    async fn peer_that_refuses_the_connection_is_offline_at_once() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut config = FleetConfig::defaults("test");
+        let mut peer = host();
+        peer.address = "127.0.0.1".into();
+        config.peer_api_port = port;
+        config.request_timeout_ms = 5_000;
+        config.hosts.push(peer.clone());
+        let fleet = FleetService::new(config, PathBuf::from("config")).unwrap();
+        let mut before = fleet.snapshot();
+        for h in &mut before.hosts {
+            h.connection = ConnectionState::Online;
+        }
+        let gone = fleet.poll_peer(&peer, &before).await;
+        assert_eq!(gone.connection, ConnectionState::Offline);
     }
 
     #[test]
