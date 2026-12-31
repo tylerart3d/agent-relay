@@ -47,9 +47,7 @@ impl Drop for VoiceSessionLease {
                 .lock()
                 .expect("voice sessions poisoned")
                 .remove(&self.id);
-            supervisor
-                .fleet
-                .update_active_requests(supervisor.active_count());
+            supervisor.publish_active();
         }
     }
 }
@@ -84,6 +82,12 @@ pub struct LlamaSwapSupervisor {
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(test)]
 const BACKGROUND_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long a worker that shares the chat model's memory waits for running replies.
+#[cfg(not(test))]
+const WORKER_LOAD_WAIT: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const WORKER_LOAD_WAIT: Duration = Duration::from_millis(800);
 
 /// How long refused background work may wait before an idle foreground model
 /// is released. Without this, a client that polls more often than the profile
@@ -363,7 +367,9 @@ impl LlamaSwapSupervisor {
         model: &str,
     ) -> Result<crate::admission::SlotLease, String> {
         let models = self.background_models()?;
-        self.admissions.mark_active();
+        if !self.independent_models().iter().any(|m| m == model) {
+            self.admissions.mark_active();
+        }
         self.admissions
             .track_checked(model, models.iter().any(|m| m == model), !models.is_empty())
     }
@@ -473,7 +479,9 @@ impl LlamaSwapSupervisor {
             let Some(profile) = host.models.iter().find(|m| m.id == *id) else {
                 return Ok(false);
             };
-            if profile.kind != WorkloadKind::Text
+            let worker = profile.is_worker_service();
+            if !(profile.kind == WorkloadKind::Text
+                || (worker && self.admissions.swap_idle(Some(id))))
                 || self.admissions.held_until(id).is_some()
                 || self.admissions.model_or_reclaim_busy(id)
                 || self
@@ -844,11 +852,15 @@ impl LlamaSwapSupervisor {
             let lent_swap = self
                 .admissions
                 .lent_swap(model_id, host.loaded_model_id.as_deref());
+            // Nobody uses the loaded model. The router sends this request here only
+            // when no other machine can take it.
+            let idle_swap = !background.iter().any(|id| id == model_id)
+                && self.loaded_model_unused(&host).await;
             let replaceable = |id: &str| {
                 cpu_embedding(id)
                     || (lent_swap && host.loaded_model_id.as_deref() == Some(id))
                     || (may_reclaim && background.iter().any(|m| m == id))
-                    || (auto_idle && host.loaded_model_id.as_deref() == Some(id))
+                    || ((auto_idle || idle_swap) && host.loaded_model_id.as_deref() == Some(id))
             };
             // Fail closed if native slot activity cannot be verified. Check again under
             // the lifecycle lock immediately before any background model is unloaded.
@@ -883,13 +895,12 @@ impl LlamaSwapSupervisor {
                 .filter(|r| cpu_embedding(&r.model))
                 .count() as u32;
             if occupied || host.active_requests.saturating_sub(background_requests) != 0 {
-                // Retryable: the other borrower's request is just ending.
+                // Retryable: both end once the running request does.
                 return Err(if lent_swap {
-                    "capacity_busy: the lent machine is still finishing a request"
+                    "capacity_busy: the lent machine is still finishing a request".into()
                 } else {
-                    "Auto cold start declined: this machine is no longer idle"
-                }
-                .into());
+                    format!("capacity_busy: {}", crate::admission::MODEL_IN_USE)
+                });
             }
         }
         // Run the cold start in its own task that owns the lifecycle lock. If the
@@ -922,6 +933,90 @@ impl LlamaSwapSupervisor {
         })
         .await
         .map_err(|error| format!("model load task failed: {error}"))?
+    }
+
+    /// The loaded model is idle for `SWAP_IDLE_AFTER`, unheld and without a voice
+    /// session. llama.cpp slots also show work that bypassed Relay; when they
+    /// cannot be read, the model counts as used.
+    async fn loaded_model_unused(&self, host: &crate::domain::HostStatus) -> bool {
+        let Some(loaded) = host.loaded_model_id.as_deref() else {
+            return false;
+        };
+        if !self.admissions.swap_idle(Some(loaded)) {
+            return false;
+        }
+        let probed = host
+            .models
+            .iter()
+            .any(|m| m.id == loaded && m.kind == WorkloadKind::Text && m.runtime == "llama.cpp");
+        !probed
+            || self
+                .model_capacity(loaded)
+                .await
+                .is_ok_and(|c| c["busy_slots"].as_u64() == Some(0) || c["loaded"] == false)
+    }
+
+    /// The endpoint for one worker request, and a lease that counts the request as
+    /// running until it is dropped. A worker beside the chat model just loads. One
+    /// that shares its memory replaces it, but first waits for running replies.
+    pub(crate) async fn begin_worker_request(
+        self: &Arc<Self>,
+        model_id: &str,
+        path: &str,
+    ) -> Result<(String, Option<crate::admission::SlotLease>), String> {
+        let independent = self.independent_models();
+        let beside = independent.iter().any(|m| m == model_id);
+        if beside {
+            if let Some(endpoint) = self.ready_upstream_endpoint(model_id, path).await? {
+                return Ok((endpoint, None));
+            }
+            let outcome = self.load_model(model_id, false).await?;
+            if outcome.state == ControlState::Conflict {
+                return Err(outcome.message);
+            }
+            return self
+                .ready_upstream_endpoint(model_id, path)
+                .await?
+                .map(|endpoint| (endpoint, None))
+                .ok_or_else(|| format!("{model_id} did not expose a ready endpoint"));
+        }
+        let deadline = Instant::now() + WORKER_LOAD_WAIT;
+        loop {
+            {
+                // No swap can start between this check and the lease.
+                let _guard = self.lifecycle.lock().await;
+                self.fleet.require_local_available()?;
+                let mut ready = self.ready_upstream_endpoint(model_id, path).await?;
+                if ready.is_none() && self.admissions.foreground_idle(&independent) {
+                    let started = Instant::now();
+                    self.note_named_use(model_id);
+                    let result = self.load_model_inner(model_id, false, None, false).await;
+                    self.record_lifecycle("load", Some(model_id), false, started, &result);
+                    self.release_auto_ownership(model_id, &result);
+                    if result?.state != ControlState::Conflict {
+                        ready = Some(
+                            self.ready_upstream_endpoint(model_id, path)
+                                .await?
+                                .ok_or_else(|| {
+                                    format!("{model_id} did not expose a ready endpoint")
+                                })?,
+                        );
+                    }
+                }
+                if let Some(endpoint) = ready {
+                    // Refused only while the machine is being taken over.
+                    if let Ok(lease) = self.track_inference(model_id) {
+                        return Ok((endpoint, Some(lease)));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "This machine is still answering another request. {model_id} loads once it finishes; try again."
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     pub(crate) async fn prepare_auto(
@@ -1335,7 +1430,7 @@ impl LlamaSwapSupervisor {
             .lock()
             .expect("voice sessions poisoned")
             .insert(id.clone(), cancel);
-        self.fleet.update_active_requests(self.active_count());
+        self.publish_active();
         Ok((
             endpoint,
             VoiceSessionLease {
@@ -1426,17 +1521,8 @@ impl LlamaSwapSupervisor {
             return Ok(self.outcome(ControlState::Noop, format!("{model_id} is already loaded")));
         }
 
-        // Worker profiles (supervised HTTP services) do not compete with the text
-        // model for the single active slot: loading one never evicts the other, and
-        // in-flight text requests do not block a worker load. llama-swap groups
-        // decide what actually stays resident.
-        let loaded_is_worker = local
-            .loaded_model_id
-            .as_deref()
-            .and_then(|id| local.models.iter().find(|model| model.id == id))
-            .is_some_and(ModelProfile::is_worker_service);
-        let worker_involved = profile.is_worker_service() || loaded_is_worker;
-
+        // A worker without its own resource pool shares the machine's memory with the
+        // text model, so each replaces the other and neither interrupts running work.
         let embedding_requests = self
             .inflight
             .read()
@@ -1452,7 +1538,7 @@ impl LlamaSwapSupervisor {
         let active = self
             .active_count()
             .saturating_sub(u32::try_from(embedding_requests).unwrap_or(u32::MAX));
-        if active > 0 && !force && !worker_involved {
+        if active > 0 && !force {
             return Ok(self.outcome(
                 ControlState::Conflict,
                 format!("{active} request(s) are currently using this host"),
@@ -1464,7 +1550,7 @@ impl LlamaSwapSupervisor {
         if force {
             self.cancel_all_inflight().await;
             self.unload_upstream().await?;
-        } else if local.loaded_model_id.is_some() && !worker_involved {
+        } else if local.loaded_model_id.is_some() {
             self.unload_foreground_models(&local.models).await?;
         }
 
@@ -2036,7 +2122,37 @@ impl LlamaSwapSupervisor {
             .write()
             .expect("inflight requests poisoned")
             .clear();
-        self.fleet.update_active_requests(self.active_count());
+        self.publish_active();
+    }
+
+    /// Services that run beside the loaded model and never count as its work.
+    fn independent_models(&self) -> Vec<String> {
+        self.local_host_status().map_or_else(
+            |_| Vec::new(),
+            |host| {
+                host.models
+                    .iter()
+                    .filter(|m| m.is_independent_service())
+                    .map(|m| m.id.clone())
+                    .collect()
+            },
+        )
+    }
+
+    /// Report running requests to the fleet and to the idle checks.
+    fn publish_active(&self) {
+        let independent = self.independent_models();
+        let beside = self
+            .inflight
+            .read()
+            .expect("inflight requests poisoned")
+            .iter()
+            .filter(|r| independent.contains(&r.model))
+            .count() as u32;
+        let active = self.active_count();
+        self.admissions
+            .set_foreground_active(active.saturating_sub(beside));
+        self.fleet.update_active_requests(active);
     }
 
     fn active_count(&self) -> u32 {
@@ -2083,14 +2199,15 @@ impl LlamaSwapSupervisor {
         };
         // Snapshots repeat on every event-stream connection; only an event that
         // involves a request counts as activity for the Auto swap grace period.
-        let activity = inflight_activity(&update);
+        let independent = self.independent_models();
         let mut inflight = self.inflight.write().expect("inflight requests poisoned");
+        let activity = inflight_activity(&update, &inflight, &independent);
         apply_inflight_update(&mut inflight, update);
         drop(inflight);
         if activity {
             self.admissions.mark_active();
         }
-        self.fleet.update_active_requests(self.active_count());
+        self.publish_active();
     }
 
     fn handle_process_error(&self, generation: u64, pid: u32, error: String) {
@@ -2128,6 +2245,7 @@ impl LlamaSwapSupervisor {
             .expect("inflight requests poisoned")
             .clear();
         self.fleet.update_active_requests(0);
+        self.admissions.set_foreground_active(0);
         child.take();
         drop(child);
         self.adopted.store(false, Ordering::SeqCst);
@@ -3235,11 +3353,21 @@ struct InflightRequest {
     model: String,
 }
 
-fn inflight_activity(update: &InflightUpdate) -> bool {
+/// Whether the event is about work of the loaded model rather than of a service in
+/// `beside`. A request that ends unseen counts as such work.
+fn inflight_activity(
+    update: &InflightUpdate,
+    running: &[InflightRequest],
+    beside: &[String],
+) -> bool {
+    let counts = |r: &InflightRequest| !beside.contains(&r.model);
     match update.operation.as_str() {
-        "snapshot" => !update.requests.is_empty(),
-        "upsert" => update.request.is_some(),
-        "remove" => update.id.is_some(),
+        "snapshot" => update.requests.iter().any(counts),
+        "upsert" => update.request.as_ref().is_some_and(counts),
+        "remove" => update
+            .id
+            .as_ref()
+            .is_some_and(|id| running.iter().find(|r| r.id == *id).is_none_or(counts)),
         _ => false,
     }
 }
@@ -3483,7 +3611,7 @@ mod tests {
             .await
             .err()
             .unwrap()
-            .contains("no longer idle"));
+            .contains(crate::admission::MODEL_IN_USE));
         supervisor.set_available(false).await.unwrap();
         assert!(!fleet.local_peer_status().available);
         assert!(
@@ -4607,21 +4735,197 @@ mod tests {
         let update =
             |json: serde_json::Value| serde_json::from_value::<InflightUpdate>(json).unwrap();
         // llama-swap repeats an empty snapshot on every event-stream connection.
-        assert!(!inflight_activity(&update(
-            serde_json::json!({"operation":"snapshot","requests":[]})
-        )));
-        assert!(inflight_activity(&update(
-            serde_json::json!({"operation":"snapshot","requests":[{"id":"a","model":"qwen"}]})
-        )));
-        assert!(inflight_activity(&update(
-            serde_json::json!({"operation":"upsert","request":{"id":"a","model":"qwen"}})
-        )));
-        assert!(inflight_activity(&update(
-            serde_json::json!({"operation":"remove","id":"a"})
-        )));
-        assert!(!inflight_activity(&update(
-            serde_json::json!({"operation":"other"})
-        )));
+        assert!(!inflight_activity(
+            &update(serde_json::json!({"operation":"snapshot","requests":[]})),
+            &[],
+            &[]
+        ));
+        assert!(inflight_activity(
+            &update(
+                serde_json::json!({"operation":"snapshot","requests":[{"id":"a","model":"qwen"}]})
+            ),
+            &[],
+            &[]
+        ));
+        assert!(inflight_activity(
+            &update(serde_json::json!({"operation":"upsert","request":{"id":"a","model":"qwen"}})),
+            &[],
+            &[]
+        ));
+        assert!(inflight_activity(
+            &update(serde_json::json!({"operation":"remove","id":"a"})),
+            &[],
+            &[]
+        ));
+        assert!(!inflight_activity(
+            &update(serde_json::json!({"operation":"other"})),
+            &[],
+            &[]
+        ));
+        // Work of a service beside the loaded model says nothing about that model.
+        let beside = ["embed".to_owned()];
+        let running = [InflightRequest {
+            id: "e".into(),
+            model: "embed".into(),
+        }];
+        for event in [
+            serde_json::json!({"operation":"upsert","request":{"id":"e","model":"embed"}}),
+            serde_json::json!({"operation":"remove","id":"e"}),
+        ] {
+            assert!(!inflight_activity(&update(event), &running, &beside));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_narrator_yields_to_auto_and_running_work_is_never_replaced() {
+        use crate::{config::FleetConfig, fleet::FleetService, telemetry::TelemetryStore};
+        use axum::{
+            extract::Path as Param,
+            routing::{get, post},
+            Json, Router,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let loaded = Arc::new(Mutex::new("narrator".to_owned()));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let load = {
+            let (loaded, events) = (loaded.clone(), events.clone());
+            move |model: &'static str| {
+                *loaded.lock().unwrap() = model.into();
+                events.lock().unwrap().push(format!("load-{model}"));
+                "ok"
+            }
+        };
+        let load_chat = load.clone();
+        let (listed, running) = (loaded.clone(), loaded.clone());
+        let (one, all, log) = (loaded.clone(), loaded.clone(), events.clone());
+        let log_all = events.clone();
+        let app = Router::new()
+            .route("/v1/models", get(move || {
+                let current = listed.lock().unwrap().clone();
+                async move {
+                    let status = |id: &str| if current == id { "loaded" } else { "unloaded" };
+                    Json(serde_json::json!({"data":[
+                        {"id":"narrator","status":{"value":status("narrator")},"meta":{"llamaswap":{"kind":"worker"}}},
+                        {"id":"chat","status":{"value":status("chat")},"meta":{"llamaswap":{"runtime":"strata"}}}
+                    ]}))
+                }
+            }))
+            .route("/running", get(move || {
+                let current = running.lock().unwrap().clone();
+                async move {
+                    Json(if current.is_empty() { serde_json::json!({"running":[]}) } else {
+                        serde_json::json!({"running":[{"model":current,"state":"ready","proxy":format!("http://{address}")}]})
+                    })
+                }
+            }))
+            .route("/upstream/narrator/health", get(move || async move { load("narrator") }))
+            .route("/upstream/chat/v1/models", get(move || async move { load_chat("chat") }))
+            .route("/api/models/unload/{model}", post(move |Param(model): Param<String>| async move {
+                log.lock().unwrap().push(format!("unload-{model}"));
+                one.lock().unwrap().clear();
+                "ok"
+            }))
+            .route("/api/models/unload", post(move || async move {
+                let model = std::mem::take(&mut *all.lock().unwrap());
+                log_all.lock().unwrap().push(format!("unload-{model}"));
+                "ok"
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = std::env::temp_dir().join(format!("relay-swap-{}", uuid::Uuid::new_v4()));
+        let mut config = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
+        config.llama_swap.listen_address = address.to_string();
+        fs::write(
+            directory.join("fleet.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let fleet = Arc::new(FleetService::new(config.clone(), directory.clone()).unwrap());
+        let supervisor = Arc::new(
+            LlamaSwapSupervisor::new(
+                &config.llama_swap,
+                &directory,
+                fleet.clone(),
+                Arc::new(TelemetryStore::new(&directory).unwrap()),
+            )
+            .unwrap(),
+        );
+        supervisor.sync_inventory().await.unwrap();
+        let taken = || std::mem::take(&mut *events.lock().unwrap());
+        let swap_idle = || fleet.local_peer_status().reclaim.swap_idle;
+        let idle = crate::admission::SWAP_IDLE_AFTER + Duration::from_millis(50);
+
+        // A recording runs: Auto may not replace the narrator, however long it takes.
+        let (_, recording) = supervisor
+            .begin_worker_request("narrator", "v1/tts")
+            .await
+            .unwrap();
+        tokio::time::sleep(idle).await;
+        assert!(!swap_idle());
+        assert!(supervisor
+            .reserve_auto("chat")
+            .await
+            .unwrap_err()
+            .starts_with("capacity_busy"));
+        // The short gap before the next line counts as use too.
+        drop(recording);
+        supervisor.admissions.mark_active();
+        assert!(!swap_idle());
+        assert!(supervisor
+            .reserve_auto("chat")
+            .await
+            .unwrap_err()
+            .contains(crate::admission::MODEL_IN_USE));
+        // A hold keeps it as well.
+        let (hold, _) = supervisor
+            .admissions
+            .add_hold("narrator", Duration::from_secs(60));
+        tokio::time::sleep(idle).await;
+        assert!(!swap_idle());
+        assert!(supervisor.reserve_auto("chat").await.is_err());
+        supervisor.admissions.release_hold(&hold);
+        assert!(taken().is_empty());
+        // Unused: Auto takes the machine.
+        assert!(swap_idle());
+        let ticket = supervisor.reserve_auto("chat").await.unwrap();
+        assert_eq!(taken(), ["unload-narrator", "load-chat"]);
+
+        // A reply runs: the narrator waits for it, then gives up without touching it.
+        let reply = supervisor.admissions.claim(&ticket, "chat").unwrap();
+        assert!(supervisor
+            .begin_worker_request("narrator", "v1/tts")
+            .await
+            .err()
+            .unwrap()
+            .contains("still answering"));
+        assert!(taken().is_empty());
+        // It loads as soon as the reply ends.
+        let waiting = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.begin_worker_request("narrator", "v1/tts").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(taken().is_empty());
+        drop(reply);
+        let (_, recording) = waiting.await.unwrap().unwrap();
+        assert_eq!(taken(), ["unload-chat", "load-narrator"]);
+        // Requests llama-swap reports count too, apart from those beside the model.
+        drop(recording);
+        tokio::time::sleep(idle).await;
+        assert!(swap_idle());
+        supervisor.inflight.write().unwrap().push(InflightRequest {
+            id: "direct".into(),
+            model: "narrator".into(),
+        });
+        supervisor.publish_active();
+        assert!(!swap_idle());
+        assert_eq!(
+            supervisor.load_model("chat", false).await.unwrap().state,
+            ControlState::Conflict
+        );
+        assert!(taken().is_empty());
+        server.abort();
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

@@ -150,6 +150,21 @@ pub struct RoutingConfig {
         skip_serializing_if = "is_default_queued_work_wait"
     )]
     pub queued_work_wait_seconds: u64,
+    /// How long a request waits for a model in use on the only machines that could
+    /// take it, before it is refused as busy.
+    #[serde(
+        default = "default_busy_model_wait",
+        skip_serializing_if = "is_default_busy_model_wait"
+    )]
+    pub busy_model_wait_seconds: u64,
+}
+
+fn default_busy_model_wait() -> u64 {
+    240
+}
+
+fn is_default_busy_model_wait(value: &u64) -> bool {
+    *value == default_busy_model_wait()
 }
 
 fn default_queued_work_wait() -> u64 {
@@ -169,6 +184,7 @@ impl Default for RoutingConfig {
             model_groups: BTreeMap::new(),
             pins_first: true,
             queued_work_wait_seconds: default_queued_work_wait(),
+            busy_model_wait_seconds: default_busy_model_wait(),
         }
     }
 }
@@ -322,6 +338,9 @@ impl RoutingConfig {
         }
         if !(30..=3600).contains(&self.queued_work_wait_seconds) {
             return Err("The wait for queued work must be between 30 and 3600 seconds".into());
+        }
+        if !(30..=3600).contains(&self.busy_model_wait_seconds) {
+            return Err("The wait for a busy model must be between 30 and 3600 seconds".into());
         }
         if self.model_groups.len() > MAX_MODEL_GROUPS {
             return Err(format!("Define at most {MAX_MODEL_GROUPS} model names"));
@@ -592,9 +611,16 @@ struct Rank {
     short_of: Option<u32>,
 }
 
+/// The machine's own model is unused and would be replaced, whoever loaded it. Comes
+/// after every machine that can take the work without unloading someone's model.
+const SWAPS_IDLE: u8 = 4;
+
 /// A background model whose machine runs a foreground model. Only that machine can
 /// say when the foreground model yields, and it counts how long the work has waited.
-const WAITS_FOR_FOREGROUND: u8 = 4;
+const WAITS_FOR_FOREGROUND: u8 = 5;
+
+/// Starts the refusal of a machine whose own model is in use.
+const OCCUPIED: &str = "machine occupied";
 
 fn candidate_rank(
     entry: &ApprovedModel,
@@ -709,7 +735,20 @@ fn candidate_rank(
         && !lent_swap
         && (host.loaded_model_id.is_some() || host.active_requests != 0)
     {
-        return Err("machine occupied; Auto will not replace its model".into());
+        if !loaded && host.reclaim.swap_idle {
+            return Ok(Rank {
+                tier: SWAPS_IDLE,
+                short_of,
+            });
+        }
+        return Err(format!(
+            "{OCCUPIED}: {}",
+            if host.routing_version < crate::fleet::SWAP_ROUTING_VERSION {
+                "it needs an Agent Relay update to replace an idle model"
+            } else {
+                crate::admission::MODEL_IN_USE
+            }
+        ));
     }
     let tier = if reclaimable || auto_swappable || lent_swap {
         2 // Background reclamation competes with cold starts after free loaded slots.
@@ -760,7 +799,7 @@ pub fn lend_borrowers(
                 .split_once('/')
                 .is_some_and(|(h, _)| h != host_id)
                 && candidate_rank(entry, snapshot, &needs, None, policy.follow_pins)
-                    .is_ok_and(|rank| rank.tier < WAITS_FOR_FOREGROUND)
+                    .is_ok_and(|rank| rank.tier < SWAPS_IDLE)
         });
         for entry in &models {
             let Some((host, model)) = entry.model.split_once('/') else {
@@ -876,6 +915,7 @@ pub fn manual_target(snapshot: &FleetSnapshot, saved: &str) -> Result<String, St
 /// fails reservation and falls through to the next candidate.
 /// Models whose context meets only the low estimate come after all others,
 /// largest context first; their runtime decides whether the prompt fits.
+/// A machine that must unload an idle model comes after those that need not.
 pub fn candidates(
     config: &RoutingConfig,
     client: &str,
@@ -911,14 +951,76 @@ pub fn candidates(
                     .any(|h| h.id == id && h.pinned_model_id.as_deref() == Some(model))
             }))
     };
-    if policy.prefer_order {
-        eligible
-            .sort_by_key(|(rank, index, model)| (unpinned(model), short(rank), *index, rank.tier));
-    } else {
-        eligible
-            .sort_by_key(|(rank, index, model)| (unpinned(model), short(rank), rank.tier, *index));
-    }
+    eligible.sort_by_key(|(rank, index, model)| {
+        let place = if policy.prefer_order {
+            (*index, rank.tier as usize)
+        } else {
+            (rank.tier as usize, *index)
+        };
+        (unpinned(model), short(rank), rank.tier == SWAPS_IDLE, place)
+    });
     eligible.into_iter().map(|(_, _, model)| model).collect()
+}
+
+/// `choices` for queued work, which leaves an idle chat model alone while another
+/// machine can take it, even one that is busy now.
+pub fn for_queued_work(
+    choices: Vec<String>,
+    snapshot: &FleetSnapshot,
+    needs: &Requirements,
+) -> Vec<String> {
+    let swaps = |model: &String| {
+        let entry = ApprovedModel {
+            model: model.clone(),
+            tools: true,
+        };
+        candidate_rank(&entry, snapshot, needs, None, false)
+            .is_ok_and(|rank| rank.tier == SWAPS_IDLE)
+    };
+    if choices.iter().all(swaps) {
+        return choices;
+    }
+    choices.into_iter().filter(|m| !swaps(m)).collect()
+}
+
+/// The machines that could take the request if their own model were not in use, as
+/// "name is running model". Machines that never replace such a model are left out.
+pub fn machines_in_use(
+    config: &RoutingConfig,
+    client: &str,
+    snapshot: &FleetSnapshot,
+    needs: &Requirements,
+) -> Vec<String> {
+    let policy = config.policy(client);
+    let approved = policy.models.as_ref().unwrap_or(&config.models);
+    let mut found = Vec::new();
+    for entry in approved {
+        let host = entry
+            .model
+            .split_once('/')
+            .and_then(|(id, _)| snapshot.hosts.iter().find(|h| h.id == id))
+            .filter(|h| h.routing_version >= crate::fleet::SWAP_ROUTING_VERSION);
+        let Some(host) = host else { continue };
+        if !candidate_rank(entry, snapshot, needs, None, policy.follow_pins)
+            .is_err_and(|reason| reason.starts_with(OCCUPIED))
+        {
+            continue;
+        }
+        let running = host.loaded_model_id.as_deref().map(|id| {
+            host.models
+                .iter()
+                .find(|m| m.id == id)
+                .map_or(id, |m| m.display_name.as_str())
+        });
+        let line = match running {
+            Some(model) => format!("{} is running {model}", host.display_name),
+            None => format!("{} is finishing a request", host.display_name),
+        };
+        if !found.contains(&line) {
+            found.push(line);
+        }
+    }
+    found
 }
 
 /// The model that queued work may free a machine for: the first of `choices`, when
@@ -1004,7 +1106,11 @@ pub fn readiness(
         context: policy.minimum_context,
         min_context: policy.minimum_context,
     };
-    let order = candidates(&resolved, client, snapshot, &needs, None);
+    let order = for_queued_work(
+        candidates(&resolved, client, snapshot, &needs, None),
+        snapshot,
+        &needs,
+    );
     let room = makes_room_for(&order, snapshot, &needs);
     let mut machines: Vec<MachineReadiness> = policy
         .models
@@ -1040,6 +1146,11 @@ pub fn readiness(
                         )
                     }
                 }
+                // Another machine can take the work, so this one keeps its model.
+                Ok(rank) if rank.tier == SWAPS_IDLE && !order.contains(&entry.model) => (
+                    "occupied",
+                    Some("the machine keeps its idle model while another can take the work".into()),
+                ),
                 Ok(rank) if rank.tier == 3 => ("busy", Some("all slots are in use".into())),
                 Ok(_) => {
                     if resident == Some(model_id) {
@@ -1052,7 +1163,7 @@ pub fn readiness(
                         Some(h) if !h.available => "off",
                         Some(h) if h.connection == ConnectionState::Offline => "offline",
                         Some(_)
-                            if reason.starts_with("machine occupied")
+                            if reason.starts_with(OCCUPIED)
                                 || reason.starts_with("GPU busy")
                                 || reason.starts_with("background model reserved") =>
                         {
@@ -2440,6 +2551,69 @@ mod tests {
         snapshot.hosts[1].connection = ConnectionState::Offline;
         assert_eq!(ocr(&snapshot).machines[0].state, "offline");
         assert!(!readiness(&config, "nobody", &snapshot).ready);
+    }
+
+    #[test]
+    fn an_idle_model_is_replaced_only_after_every_other_choice() {
+        let (mut config, mut snapshot, needs) = pinned_fixture();
+        config.clients.insert(
+            "openbot".into(),
+            ClientPolicy {
+                mode: RouteMode::Auto,
+                prefer_order: true,
+                ..Default::default()
+            },
+        );
+        for host in &mut snapshot.hosts {
+            host.display_name = host.id.clone();
+            let mut narrator = host.models[0].clone();
+            narrator.id = "narrator".into();
+            narrator.display_name = "Narrator".into();
+            narrator.kind = WorkloadKind::Worker;
+            host.models.push(narrator);
+            host.routing_version = crate::fleet::ROUTING_VERSION;
+            host.pinned_model_id = None;
+            host.loaded_model_id = Some("narrator".into());
+        }
+        let choices =
+            |snapshot: &FleetSnapshot| candidates(&config, "openbot", snapshot, &needs, None);
+        let in_use =
+            |snapshot: &FleetSnapshot| machines_in_use(&config, "openbot", snapshot, &needs);
+        let named =
+            |host: &crate::domain::HostStatus| format!("{} is running Narrator", host.display_name);
+        // Both models are in use: the request waits, and the refusal names them.
+        assert!(choices(&snapshot).is_empty());
+        assert_eq!(
+            in_use(&snapshot),
+            [named(&snapshot.hosts[0]), named(&snapshot.hosts[1])]
+        );
+        // The first is idle, so it makes way.
+        snapshot.hosts[0].reclaim.swap_idle = true;
+        assert_eq!(choices(&snapshot), ["desktop/qwen"]);
+        assert_eq!(in_use(&snapshot), [named(&snapshot.hosts[1])]);
+        // A machine that need not unload anything goes first, listed second or not.
+        snapshot.hosts[1].loaded_model_id = None;
+        assert_eq!(choices(&snapshot), ["laptop/qwen", "desktop/qwen"]);
+        // Queued work leaves the idle model alone while the other machine is there.
+        let queued =
+            |snapshot: &FleetSnapshot| for_queued_work(choices(snapshot), snapshot, &needs);
+        assert_eq!(queued(&snapshot), ["laptop/qwen"]);
+        let ready = readiness(&config, "openbot", &snapshot);
+        assert_eq!(ready.host.as_deref(), Some("laptop"));
+        snapshot.hosts[1].available = false;
+        assert_eq!(queued(&snapshot), ["desktop/qwen"]);
+        let ready = readiness(&config, "openbot", &snapshot);
+        assert!(ready.ready && ready.needs_swap);
+        assert!(in_use(&snapshot).is_empty());
+        // A pin on the machine is the user's choice and comes first.
+        snapshot.hosts[1].available = true;
+        snapshot.hosts[0].pinned_model_id = Some("qwen".into());
+        assert_eq!(choices(&snapshot), ["desktop/qwen", "laptop/qwen"]);
+        // An older machine never replaces the model, so nothing waits for it.
+        snapshot.hosts[1].available = false;
+        snapshot.hosts[0].reclaim.swap_idle = false;
+        snapshot.hosts[0].routing_version = 9;
+        assert!(choices(&snapshot).is_empty() && in_use(&snapshot).is_empty());
     }
 
     #[test]

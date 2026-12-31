@@ -545,9 +545,20 @@ async fn worker_proxy_request(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    let endpoint = if state.fleet.is_local_host(&host_id) {
-        match local_upstream_endpoint(&state, &model_id, &path_and_query).await {
-            Ok(endpoint) => endpoint,
+    let (endpoint, lease) = if state.fleet.is_local_host(&host_id) {
+        if let Err(error) = state.fleet.require_local_available() {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "profile_unavailable",
+                error,
+            );
+        }
+        match state
+            .llama_swap
+            .begin_worker_request(&model_id, &path_and_query)
+            .await
+        {
+            Ok(ready) => ready,
             Err(error) => {
                 return openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -561,11 +572,29 @@ async fn worker_proxy_request(
             .fleet
             .peer_worker_endpoint(&host_id, &model_id, &path_and_query)
         {
-            Ok(endpoint) => endpoint,
+            Ok(endpoint) => (endpoint, None),
             Err(error) => return openai_error(StatusCode::NOT_FOUND, "unknown_host", error),
         }
     };
-    forward_streaming(&state.client, method, headers, endpoint, body, None).await
+    let response = forward_streaming(&state.client, method, headers, endpoint, body, None).await;
+    hold_while_sending(response, lease)
+}
+
+/// Keep `lease` until the whole response is sent or the client goes away.
+pub(crate) fn hold_while_sending(
+    response: Response,
+    lease: Option<crate::admission::SlotLease>,
+) -> Response {
+    let Some(lease) = lease else { return response };
+    response.map(|body| {
+        let mut data = body.into_data_stream();
+        Body::from_stream(async_stream::stream! {
+            let _lease = lease;
+            while let Some(item) = data.next().await {
+                yield item;
+            }
+        })
+    })
 }
 
 /// The speech route a voice request needs, or None when the path is not a speech route.
@@ -1479,6 +1508,11 @@ async fn client_proxy_request(
                 &requirements,
                 previous.as_deref(),
             );
+            let choices = if queued {
+                crate::routing::for_queued_work(choices, &current, &requirements)
+            } else {
+                choices
+            };
             // Only the first machine is asked to free itself, and only for queued work.
             let make_room = queued
                 .then(|| crate::routing::makes_room_for(&choices, &current, &requirements))
@@ -1523,9 +1557,24 @@ async fn client_proxy_request(
                 }
                 Err(failures) => failures,
             };
-            let busy = failures
-                .iter()
-                .any(|error| error.contains(": capacity_busy:"));
+            // Queued work has its own retry; a person's request waits for the model.
+            let in_use = if queued {
+                Vec::new()
+            } else {
+                crate::routing::machines_in_use(&current_routing, &client, &current, &requirements)
+            };
+            let busy = !in_use.is_empty()
+                || failures
+                    .iter()
+                    .any(|error| error.contains(": capacity_busy:"));
+            if !queued
+                && (!in_use.is_empty()
+                    || failures
+                        .iter()
+                        .any(|error| error.contains(crate::admission::MODEL_IN_USE)))
+            {
+                wait_limit = Duration::from_secs(current_routing.busy_model_wait_seconds);
+            }
             // Queued work is never cancelled for a chat, so a chat waits it out.
             if !queued
                 && failures
@@ -1578,7 +1627,7 @@ async fn client_proxy_request(
             );
             // Worded as an OpenAI context-length error so that clients compact
             // the conversation instead of retrying the same request.
-            let overflow = (failures.is_empty())
+            let overflow = (failures.is_empty() && !busy)
                 .then(|| {
                     crate::routing::context_overflow(
                         &current_routing,
@@ -1591,7 +1640,14 @@ async fn client_proxy_request(
             if let Some(limit) = overflow {
                 return context_length_exceeded(limit, requirements.min_context);
             }
-            let reason = if failures.is_empty() {
+            let reason = if !in_use.is_empty() {
+                format!(
+                    "No machine is free for this message: {}. Relay waited {} seconds. Try again \
+                     when it finishes, unload that model in Agent Relay, or turn on another machine.",
+                    in_use.join("; "),
+                    started.elapsed().as_secs()
+                )
+            } else if failures.is_empty() {
                 crate::routing::rejection_message(
                     &current_routing,
                     &client,

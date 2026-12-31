@@ -245,6 +245,19 @@ describe("ModelMenu controls", () => {
     await user.selectOptions(pin, "");
     expect(tauri.invoke).toHaveBeenCalledWith("set_host_pin", { hostId: "workstation", modelId: null });
 
+    // A running model that is not pinned says so, and only a pin gets the pin badge.
+    workstation.loaded_model_id = "workstation-3";
+    workstation.selected_model_id = "workstation-3";
+    openModelMenu("workstation", 72);
+    await screen.findByText(/^Not pinned\. The running model can be replaced/);
+    expect(screen.getByRole("menuitem", { name: /running, used by Manual apps, not pinned$/ })).toBeTruthy();
+    expect(screen.queryByText("Pinned")).toBeNull();
+    expect(screen.queryByText("Selected")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Model for this machine"), "workstation-3");
+    expect(await screen.findByText("Pinned")).toBeTruthy();
+    expect(screen.queryByText(/^Not pinned/)).toBeNull();
+    expect(screen.queryByText("Used by Manual apps")).toBeNull();
+
     // An older machine cannot save a pin, so it offers none.
     openModelMenu("m1-pro", 71);
     await screen.findByRole("menuitem", { name: /^M1 Running/ });
