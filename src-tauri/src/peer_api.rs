@@ -855,11 +855,22 @@ async fn prepare_auto(
     }
 }
 
+#[derive(Deserialize)]
+struct AutoReserveRequest {
+    model_id: String,
+    #[serde(flatten)]
+    priority: crate::admission::AutoPriority,
+}
+
 async fn reserve_auto(
     State(state): State<PeerServerState>,
-    Json(request): Json<AutoPrepareRequest>,
+    Json(request): Json<AutoReserveRequest>,
 ) -> Response {
-    match state.llama_swap.reserve_auto(&request.model_id).await {
+    match state
+        .llama_swap
+        .reserve_auto_as(&request.model_id, request.priority)
+        .await
+    {
         Ok(token) => Json(serde_json::json!({"reservation": token})).into_response(),
         Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
     }

@@ -23,6 +23,9 @@ struct AdmissionState {
     /// so a lend that lapses never leaves a model blocking the lender. A model
     /// reserved or loaded later without a lend leaves this list.
     lent: Vec<String>,
+    /// When a normal request last found this machine full. Queued background
+    /// work leaves the next free slot to it.
+    normal_waiting: Option<Instant>,
 }
 
 struct Lend {
@@ -55,6 +58,25 @@ pub(crate) const LEND_QUIET: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(crate) const LEND_QUIET: Duration = Duration::from_millis(200);
 
+/// A waiting request asks again every half second; one that stopped asking has
+/// left or was served elsewhere.
+const NORMAL_WAITING_FRESH: Duration = Duration::from_secs(2);
+
+/// Part of the refusal a normal request gets while queued background work runs.
+pub(crate) const BEHIND_QUEUED_WORK: &str = "queued background work is still finishing";
+
+/// How a request asks for a slot. Older peers ignore both fields.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub(crate) struct AutoPriority {
+    /// Queued work: a normal request takes the next free slot first.
+    #[serde(default)]
+    pub queued: bool,
+    /// No other machine can serve this background model, so an idle chat model
+    /// is unloaded without the usual wait.
+    #[serde(default)]
+    pub make_room: bool,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReclaimStatus {
     pub models: Vec<String>,
@@ -75,6 +97,10 @@ pub struct ReclaimStatus {
     pub lent_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lent_until_ms: Option<u64>,
+    /// The loaded chat model is unused, so queued background work with no other
+    /// machine may unload it now.
+    #[serde(default)]
+    pub can_make_room: bool,
 }
 
 pub(crate) struct ReclaimLease {
@@ -118,6 +144,7 @@ struct Entry {
     /// A side model's work runs beside the chat model and never blocks it.
     side: bool,
     interactive: bool,
+    queued: bool,
     cancel: tokio::sync::watch::Sender<bool>,
     expires: Option<Instant>,
 }
@@ -147,7 +174,7 @@ impl Admissions {
         slots: u32,
         observed: u32,
     ) -> Result<SlotLease, String> {
-        self.reserve_classified(model, slots, observed, false, false)
+        self.reserve_classified(model, slots, observed, false, false, false)
     }
 
     pub(crate) fn reserve_classified(
@@ -157,9 +184,17 @@ impl Admissions {
         observed: u32,
         background: bool,
         enabled: bool,
+        queued: bool,
     ) -> Result<SlotLease, String> {
         let mut state = self.0.lock().expect("admissions poisoned");
         state.prune();
+        if queued
+            && state
+                .normal_waiting
+                .is_some_and(|at| at.elapsed() < NORMAL_WAITING_FRESH)
+        {
+            return Err("capacity_busy: another request goes before queued work".into());
+        }
         if background && state.blocks_background() {
             return Err(BACKGROUND_BUSY.into());
         }
@@ -169,8 +204,14 @@ impl Admissions {
         let entries = &mut state.entries;
         let now = Instant::now();
         entries.retain(|_, e| e.expires.is_none_or(|t| t > now));
+        let behind_queued = !queued && entries.values().any(|e| e.queued && !e.side);
         if entries.values().any(|e| e.model != model && !e.side) {
-            return Err("capacity_busy: another model has reserved work".into());
+            return Err(if behind_queued {
+                state.normal_waiting = Some(now);
+                format!("capacity_busy: {BEHIND_QUEUED_WORK}")
+            } else {
+                "capacity_busy: another model has reserved work".into()
+            });
         }
         let active = entries
             .values()
@@ -178,7 +219,17 @@ impl Admissions {
             .count() as u32;
         let pending = entries.values().filter(|e| !e.side).count() as u32 - active;
         if active.max(observed).saturating_add(pending) >= slots.max(1) {
-            return Err("capacity_busy: all model slots are occupied or reserved".into());
+            if !queued {
+                state.normal_waiting = Some(now);
+            }
+            return Err(if behind_queued {
+                format!("capacity_busy: {BEHIND_QUEUED_WORK}")
+            } else {
+                "capacity_busy: all model slots are occupied or reserved".into()
+            });
+        }
+        if !queued {
+            state.normal_waiting = None;
         }
         if !background {
             // Admitted as ordinary work. Were it to count as lent once loaded, its
@@ -195,6 +246,7 @@ impl Admissions {
                 model: model.into(),
                 side: false,
                 interactive: enabled && !background,
+                queued,
                 cancel,
                 expires: Some(now + Duration::from_secs(630)),
             },
@@ -236,6 +288,7 @@ impl Admissions {
                 model: model.into(),
                 side: true,
                 interactive: false,
+                queued: false,
                 cancel,
                 expires: Some(Instant::now() + Duration::from_secs(630)),
             },
@@ -290,6 +343,7 @@ impl Admissions {
                 model: model.into(),
                 side: false,
                 interactive: policy_enabled && !background,
+                queued: false,
                 cancel,
                 expires: None,
             },
@@ -389,6 +443,7 @@ impl Admissions {
             held_until_ms: None,
             lent_models: Vec::new(),
             lent_until_ms: None,
+            can_make_room: false,
         }
     }
 
@@ -857,11 +912,15 @@ mod reclaim_tests {
         let intent = pool.begin_reclaim("chat", &models).unwrap();
         assert_eq!(pool.background_count(&models), 6);
         assert!(pool.track_checked("ocr", true, true).is_err());
-        assert!(pool.reserve_classified("ocr", 6, 0, true, true).is_err());
-        assert!(pool.reserve_classified("chat", 1, 0, false, true).is_err());
+        assert!(pool
+            .reserve_classified("ocr", 6, 0, true, true, false)
+            .is_err());
+        assert!(pool
+            .reserve_classified("chat", 1, 0, false, true, false)
+            .is_err());
         drop(pages);
         let ticket = pool
-            .reserve_classified("chat", 1, 0, false, true)
+            .reserve_classified("chat", 1, 0, false, true, false)
             .unwrap()
             .into_ticket();
         drop(intent);
@@ -884,8 +943,12 @@ mod reclaim_tests {
             "its own slots are full"
         );
         // The chat model still reserves, reclaims and counts as idle beside them.
-        let chat = pool.reserve_classified("chat", 2, 0, false, true).unwrap();
-        assert!(pool.reserve_classified("chat", 2, 0, false, true).is_ok());
+        let chat = pool
+            .reserve_classified("chat", 2, 0, false, true, false)
+            .unwrap();
+        assert!(pool
+            .reserve_classified("chat", 2, 0, false, true, false)
+            .is_ok());
         drop(chat);
         // A reclaim for the chat model is not blocked by the running pages...
         let reclaim = pool.begin_reclaim("chat", &["ocr".to_owned()]).unwrap();
@@ -900,7 +963,9 @@ mod reclaim_tests {
         let page = pool.reserve_side("docling", 8, 0).unwrap();
         assert!(pool.is_idle());
         drop(page);
-        let chat = pool.reserve_classified("chat", 1, 0, false, false).unwrap();
+        let chat = pool
+            .reserve_classified("chat", 1, 0, false, false, false)
+            .unwrap();
         assert!(!pool.is_idle());
         drop(chat);
     }
@@ -924,7 +989,7 @@ mod reclaim_tests {
         assert!(pool.begin_reclaim("other", &["ocr".into()]).is_err());
         drop(chat);
         let ticket = pool
-            .reserve_classified("chat", 1, 0, false, true)
+            .reserve_classified("chat", 1, 0, false, true, false)
             .unwrap()
             .into_ticket();
         pool.0
@@ -948,10 +1013,30 @@ mod reclaim_tests {
         assert_eq!(pool.background_count(&["ocr".into()]), 0);
         drop((page, chat));
         let ticket = pool
-            .reserve_classified("ocr", 1, 0, true, true)
+            .reserve_classified("ocr", 1, 0, true, true, false)
             .unwrap()
             .into_ticket();
         pool.cancel_model("ocr");
         assert!(pool.claim(&ticket, "ocr").is_err());
+    }
+
+    #[test]
+    fn a_normal_request_goes_before_queued_work() {
+        let pool = Arc::new(Admissions::default());
+        let ask = |queued| pool.reserve_classified("chat", 1, 0, false, true, queued);
+        let first = ask(true).unwrap();
+        // Behind another queued request there is nothing to wait out specially.
+        assert!(!ask(true).err().unwrap().contains(BEHIND_QUEUED_WORK));
+        assert!(ask(false).err().unwrap().contains(BEHIND_QUEUED_WORK));
+        drop(first);
+        // The slot is free, and the waiting normal request gets it.
+        assert!(ask(true).err().unwrap().starts_with("capacity_busy:"));
+        let normal = ask(false).unwrap();
+        assert!(!ask(false).err().unwrap().contains(BEHIND_QUEUED_WORK));
+        drop(normal);
+        // One that stopped asking no longer holds queued work back.
+        assert!(ask(true).is_err());
+        std::thread::sleep(NORMAL_WAITING_FRESH + Duration::from_millis(50));
+        assert!(ask(true).is_ok());
     }
 }

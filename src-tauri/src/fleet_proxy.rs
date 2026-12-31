@@ -107,6 +107,7 @@ pub async fn serve(
         .layer(hermes_bridge_cors());
     let app = Router::new()
         .route("/api/v1/status", get(fleet_status))
+        .route("/api/v1/ready", get(clients_ready))
         .route("/api/v1/routing/waiting", get(routing_waiting))
         .route("/api/v1/routing/decisions", get(routing_decisions))
         .route("/api/v1/clients/last-requests", get(all_last_requests))
@@ -312,6 +313,62 @@ async fn routing_decisions(
             error,
         ),
     }
+}
+
+/// `?client=a&client=b`: whether each Auto client's work would be served now, and
+/// where. Loads and reserves nothing.
+async fn clients_ready(State(state): State<ProxyState>, OriginalUri(uri): OriginalUri) -> Response {
+    let clients = match ready_clients(uri.query()) {
+        Ok(clients) => clients,
+        Err(error) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request", error),
+    };
+    let routing = match state.fleet.routing_config() {
+        Ok(routing) => routing,
+        Err(error) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "routing_config_error",
+                error,
+            )
+        }
+    };
+    let snapshot = state.fleet.refresh().await;
+    let clients: Vec<_> = clients
+        .iter()
+        .map(|client| crate::routing::readiness(&routing, client, &snapshot))
+        .collect();
+    Json(serde_json::json!({"clients": clients})).into_response()
+}
+
+/// Client names need no percent-decoding: valid ones are letters, digits and `_`.
+fn ready_clients(query: Option<&str>) -> Result<Vec<String>, String> {
+    let clients: Vec<String> = query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("client="))
+        .map(str::to_owned)
+        .collect();
+    if clients.is_empty() || clients.len() > crate::routing::MAX_CONFIG_CLIENTS {
+        return Err("Name 1 to 32 clients, as ?client=recall_text&client=recall_ocr".into());
+    }
+    if let Some(bad) = clients
+        .iter()
+        .find(|c| !crate::routing::is_valid_client_name(c))
+    {
+        let shown: String = bad.chars().take(40).collect();
+        return Err(format!("Not a client name: {shown}"));
+    }
+    Ok(clients)
+}
+
+/// `x-agentrelay-priority: background` marks queued work. `low` means the same.
+fn is_queued_work(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-agentrelay-priority")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.eq_ignore_ascii_case("background") || value.eq_ignore_ascii_case("low")
+        })
 }
 
 async fn routing_waiting(
@@ -1381,10 +1438,13 @@ async fn client_proxy_request(
     let mut headers = headers;
     headers.remove("x-agentrelay-reservation");
     headers.remove("x-agentrelay-auto");
+    let queued = is_queued_work(&headers);
+    headers.remove("x-agentrelay-priority");
     let selected_model = if auto {
         let previous = state.fleet.session_route(&client, affinity);
         let started = Instant::now();
         let mut waiting = None;
+        let mut wait_limit = Duration::from_secs(30);
         let selected = loop {
             let current = state.fleet.snapshot();
             let current_routing = match state
@@ -1419,15 +1479,24 @@ async fn client_proxy_request(
                 &requirements,
                 previous.as_deref(),
             );
+            // Only the first machine is asked to free itself, and only for queued work.
+            let make_room = queued
+                .then(|| crate::routing::makes_room_for(&choices, &current, &requirements))
+                .flatten()
+                .map(str::to_owned);
             let reserved = crate::routing::reserve_first(choices, |candidate| {
                 let state = &state;
+                let priority = crate::admission::AutoPriority {
+                    queued,
+                    make_room: make_room.as_deref() == Some(candidate.as_str()),
+                };
                 async move {
                     let (host, model) = candidate.split_once('/').expect("validated candidate");
                     let local = state.fleet.is_local_host(host);
                     let token = if local {
-                        state.llama_swap.reserve_auto(model).await
+                        state.llama_swap.reserve_auto_as(model, priority).await
                     } else {
-                        state.fleet.reserve_peer_auto(host, model).await
+                        state.fleet.reserve_peer_auto(host, model, priority).await
                     }?;
                     Ok(AutoReservation {
                         token,
@@ -1457,7 +1526,15 @@ async fn client_proxy_request(
             let busy = failures
                 .iter()
                 .any(|error| error.contains(": capacity_busy:"));
-            if busy && started.elapsed() < Duration::from_secs(30) {
+            // Queued work is never cancelled for a chat, so a chat waits it out.
+            if !queued
+                && failures
+                    .iter()
+                    .any(|error| error.contains(crate::admission::BEHIND_QUEUED_WORK))
+            {
+                wait_limit = Duration::from_secs(current_routing.queued_work_wait_seconds);
+            }
+            if busy && started.elapsed() < wait_limit {
                 if waiting.is_none() {
                     let guard = match state.fleet.routing_waiting.enter(&client) {
                         Ok(g) => g,
@@ -1540,7 +1617,7 @@ async fn client_proxy_request(
                 },
                 reason,
             );
-            if busy {
+            if busy || queued {
                 response
                     .headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -1696,6 +1773,7 @@ async fn proxy_request(
     let mut headers = headers;
     headers.remove("x-agentrelay-auto");
     headers.remove("x-agentrelay-reservation");
+    headers.remove("x-agentrelay-priority");
     let bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request", error),
@@ -4907,5 +4985,28 @@ mod last_request_metrics_tests {
             ),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn the_ready_route_takes_bounded_client_names() {
+        assert_eq!(
+            ready_clients(Some("client=recall_text&client=recall_ocr&x=1")).unwrap(),
+            ["recall_text", "recall_ocr"]
+        );
+        assert!(ready_clients(None).is_err());
+        assert!(ready_clients(Some("client=")).is_err());
+        assert!(ready_clients(Some("client=../etc")).is_err());
+        assert!(ready_clients(Some(&"client=a&".repeat(33))).is_err());
+    }
+
+    #[test]
+    fn only_a_known_priority_marks_queued_work() {
+        let marked = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-agentrelay-priority", HeaderValue::from_static(value));
+            is_queued_work(&headers)
+        };
+        assert!(marked("background") && marked("Low"));
+        assert!(!marked("high") && !is_queued_work(&HeaderMap::new()));
     }
 }

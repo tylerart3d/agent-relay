@@ -373,6 +373,16 @@ impl LlamaSwapSupervisor {
     }
 
     async fn check_background_residency(&self, model: &str) -> Result<(), String> {
+        self.check_background_residency_as(model, false).await
+    }
+
+    /// With `make_room`, an idle foreground model leaves now instead of after
+    /// `FOREGROUND_RELEASE_AFTER`, and the background model may load at once.
+    async fn check_background_residency_as(
+        &self,
+        model: &str,
+        make_room: bool,
+    ) -> Result<(), String> {
         let backgrounds = self.background_models()?;
         if !backgrounds.iter().any(|m| m == model) {
             return Ok(());
@@ -427,11 +437,15 @@ impl LlamaSwapSupervisor {
             .lock()
             .expect("background wait poisoned")
             .refused(Instant::now());
-        if waited {
+        // An agent pausing between tool calls keeps its model.
+        let make_room = make_room && self.admissions.quiet_for_lend();
+        if waited || make_room {
             if let Some(ids) = blockers.into_iter().collect::<Option<Vec<&str>>>() {
                 // Best effort: on any doubt the foreground model stays resident.
-                if let Err(error) = self.release_idle_foreground(&host, &ids).await {
-                    eprintln!("idle foreground release skipped: {error}");
+                match self.release_idle_foreground(&host, &ids).await {
+                    Ok(true) if make_room => return Ok(()),
+                    Ok(_) => {}
+                    Err(error) => eprintln!("idle foreground release skipped: {error}"),
                 }
             }
         }
@@ -753,6 +767,16 @@ impl LlamaSwapSupervisor {
         path: &str,
         auto: bool,
     ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), String> {
+        self.prepare_inference_as(model_id, path, auto, false).await
+    }
+
+    async fn prepare_inference_as(
+        self: &Arc<Self>,
+        model_id: &str,
+        path: &str,
+        auto: bool,
+        make_room: bool,
+    ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), String> {
         let guard = self.lifecycle.clone().lock_owned().await;
         self.fleet.require_local_available()?;
         if auto
@@ -764,7 +788,8 @@ impl LlamaSwapSupervisor {
         {
             return Err("Auto declined: GPU is busy with another application".into());
         }
-        self.check_background_residency(model_id).await?;
+        self.check_background_residency_as(model_id, make_room)
+            .await?;
         if let Some(endpoint) = self.ready_model_endpoint(model_id, path).await? {
             return Ok((endpoint, guard));
         }
@@ -904,17 +929,35 @@ impl LlamaSwapSupervisor {
         model_id: &str,
         path: &str,
     ) -> Result<(), String> {
+        self.prepare_auto_as(model_id, path, false).await
+    }
+
+    async fn prepare_auto_as(
+        self: &Arc<Self>,
+        model_id: &str,
+        path: &str,
+        make_room: bool,
+    ) -> Result<(), String> {
         tokio::time::timeout(
             crate::fleet::PEER_LOAD_TIMEOUT,
-            self.prepare_inference(model_id, path, true),
+            self.prepare_inference_as(model_id, path, true, make_room),
         )
         .await
         .map_err(|_| "Auto model preparation timed out".to_owned())?
         .map(|_| ())
     }
 
-    /// A host-owned, single-use claim closes the gap between readiness and inference.
+    #[cfg(test)]
     pub(crate) async fn reserve_auto(self: &Arc<Self>, model_id: &str) -> Result<String, String> {
+        self.reserve_auto_as(model_id, Default::default()).await
+    }
+
+    /// A host-owned, single-use claim closes the gap between readiness and inference.
+    pub(crate) async fn reserve_auto_as(
+        self: &Arc<Self>,
+        model_id: &str,
+        priority: crate::admission::AutoPriority,
+    ) -> Result<String, String> {
         self.fleet.require_local_available()?;
         let host = self.local_host_status()?;
         if host
@@ -998,13 +1041,16 @@ impl LlamaSwapSupervisor {
                 busy,
                 is_background,
                 !background.is_empty(),
+                priority.queued,
             )?
         };
         if _reclaim.is_some() {
             tokio::time::timeout(Duration::from_secs(120), self.prepare_auto(model_id, "v1/chat/completions"))
                 .await.map_err(|_| "capacity_busy: interactive model preparation timed out; retry after it becomes ready".to_owned())??;
         } else {
-            self.prepare_auto(model_id, "v1/chat/completions").await?;
+            let make_room = priority.make_room && is_background;
+            self.prepare_auto_as(model_id, "v1/chat/completions", make_room)
+                .await?;
         }
         Ok(lease.into_ticket())
     }
@@ -4218,6 +4264,41 @@ mod tests {
                 && e.outcome == "applied"));
         // The background retry is admitted with no cooldown.
         supervisor.check_background_residency("ocr").await.unwrap();
+
+        // Queued work with no other machine does not wait, but it leaves a running
+        // reply, a held model and an agent's pause between requests alone.
+        *loaded.lock().unwrap() = "chat".into();
+        events.lock().unwrap().clear();
+        supervisor.sync_inventory().await.unwrap();
+        let can_make_room = || fleet.local_peer_status().reclaim.can_make_room;
+        let reply = supervisor.track_inference("chat").unwrap();
+        tokio::time::sleep(crate::admission::LEND_QUIET + Duration::from_millis(50)).await;
+        assert!(supervisor
+            .check_background_residency_as("ocr", true)
+            .await
+            .is_err());
+        assert!(!can_make_room());
+        drop(reply);
+        supervisor.admissions.mark_active();
+        assert!(occupied(
+            supervisor.check_background_residency_as("ocr", true).await
+        ));
+        tokio::time::sleep(crate::admission::LEND_QUIET + Duration::from_millis(50)).await;
+        let (hold, _) = supervisor
+            .admissions
+            .add_hold("chat", Duration::from_secs(60));
+        assert!(!can_make_room());
+        assert!(occupied(
+            supervisor.check_background_residency_as("ocr", true).await
+        ));
+        supervisor.admissions.release_hold(&hold);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(can_make_room());
+        supervisor
+            .check_background_residency_as("ocr", true)
+            .await
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["unload-chat"]);
         server.abort();
     }
 
