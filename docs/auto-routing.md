@@ -433,6 +433,8 @@ same). Relay removes the header before forwarding. Requests without it behave as
   after 3 minutes, when no other machine that is On can take it. Idle means no request
   running or reserved, no hold or voice session, and nothing in the last 30 seconds. With
   several such machines, only the first is asked.
+- Without the mark too, a machine is asked to give up its idle chat model only when no
+  other machine can take the background work. A full machine counts as one that can.
 - A refused queued request always carries `Retry-After`; its prompt was not submitted.
 - The machine that runs the model needs routing version 9. An older one ignores the mark.
 

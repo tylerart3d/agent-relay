@@ -891,6 +891,14 @@ pub fn candidates(
             eligible.push((rank, index, entry.model.clone()));
         }
     }
+    // Asking a machine to free itself starts its wait, and an idle chat model is then
+    // unloaded. That is for work that no other machine can take.
+    if eligible
+        .iter()
+        .any(|(rank, _, _)| rank.tier < WAITS_FOR_FOREGROUND)
+    {
+        eligible.retain(|(rank, _, _)| rank.tier < WAITS_FOR_FOREGROUND);
+    }
     let short = |rank: &Rank| rank.short_of.map(std::cmp::Reverse);
     // A pin is the user's own choice, so it outranks Auto's preferences.
     let unpinned = |model: &str| {
@@ -2453,5 +2461,27 @@ mod tests {
         snapshot.hosts[1].loaded_model_id = None;
         assert_eq!(room(&snapshot), None);
         assert_eq!(makes_room_for(&[], &snapshot, &needs), None);
+        // The desktop's chat model is left alone while the laptop can take the work,
+        // even when the laptop is full.
+        let config = RoutingConfig {
+            models: choices
+                .iter()
+                .map(|model| ApprovedModel {
+                    model: model.clone(),
+                    tools: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None),
+            ["laptop/ocr"]
+        );
+        snapshot.hosts[1].loaded_model_id = Some("ocr".into());
+        snapshot.hosts[1].active_requests = 9;
+        assert_eq!(
+            candidates(&config, "openbot", &snapshot, &needs, None),
+            ["laptop/ocr"]
+        );
     }
 }
