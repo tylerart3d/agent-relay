@@ -361,6 +361,43 @@ fn ready_clients(query: Option<&str>) -> Result<Vec<String>, String> {
     Ok(clients)
 }
 
+/// How long a request that found no slot may wait for one, or None when waiting would
+/// not help. Queued work is never cancelled for a chat, so a chat waits it out, and a
+/// chat waits for a model that is in use on the only machines that could take it.
+fn busy_wait(
+    failures: &[String],
+    in_use: &[String],
+    queued: bool,
+    routing: &crate::routing::RoutingConfig,
+) -> Option<Duration> {
+    let refused = |text: &str| failures.iter().any(|error| error.contains(text));
+    if in_use.is_empty() && !refused(": capacity_busy:") {
+        return None;
+    }
+    let mut wait = Duration::from_secs(30);
+    if !queued && refused(crate::admission::BEHIND_QUEUED_WORK) {
+        wait = wait.max(Duration::from_secs(routing.queued_work_wait_seconds));
+    }
+    // Each round asks every machine again, so one that fails to load its model is not
+    // made to try for the whole wait.
+    let failing = failures
+        .iter()
+        .any(|error| !error.contains(": capacity_busy:"));
+    if !queued && !failing && (!in_use.is_empty() || refused(crate::admission::MODEL_IN_USE)) {
+        wait = wait.max(Duration::from_secs(routing.busy_model_wait_seconds));
+    }
+    Some(wait)
+}
+
+fn in_use_message(in_use: &[String], waited: Duration) -> String {
+    format!(
+        "No machine is free for this message: {}. Relay waited {} seconds. Try again when it \
+         finishes, unload that model in Agent Relay, or turn on another machine.",
+        in_use.join("; "),
+        waited.as_secs()
+    )
+}
+
 /// `x-agentrelay-priority: background` marks queued work. `low` means the same.
 fn is_queued_work(headers: &HeaderMap) -> bool {
     headers
@@ -1563,26 +1600,10 @@ async fn client_proxy_request(
             } else {
                 crate::routing::machines_in_use(&current_routing, &client, &current, &requirements)
             };
-            let busy = !in_use.is_empty()
-                || failures
-                    .iter()
-                    .any(|error| error.contains(": capacity_busy:"));
-            if !queued
-                && (!in_use.is_empty()
-                    || failures
-                        .iter()
-                        .any(|error| error.contains(crate::admission::MODEL_IN_USE)))
-            {
-                wait_limit = Duration::from_secs(current_routing.busy_model_wait_seconds);
-            }
-            // Queued work is never cancelled for a chat, so a chat waits it out.
-            if !queued
-                && failures
-                    .iter()
-                    .any(|error| error.contains(crate::admission::BEHIND_QUEUED_WORK))
-            {
-                wait_limit = Duration::from_secs(current_routing.queued_work_wait_seconds);
-            }
+            let wait = busy_wait(&failures, &in_use, queued, &current_routing);
+            let busy = wait.is_some();
+            // A longer reason to wait, once seen, holds for the whole wait.
+            wait_limit = wait_limit.max(wait.unwrap_or_default());
             if busy && started.elapsed() < wait_limit {
                 if waiting.is_none() {
                     let guard = match state.fleet.routing_waiting.enter(&client) {
@@ -1641,12 +1662,7 @@ async fn client_proxy_request(
                 return context_length_exceeded(limit, requirements.min_context);
             }
             let reason = if !in_use.is_empty() {
-                format!(
-                    "No machine is free for this message: {}. Relay waited {} seconds. Try again \
-                     when it finishes, unload that model in Agent Relay, or turn on another machine.",
-                    in_use.join("; "),
-                    started.elapsed().as_secs()
-                )
+                in_use_message(&in_use, started.elapsed())
             } else if failures.is_empty() {
                 crate::routing::rejection_message(
                     &current_routing,
@@ -3518,6 +3534,34 @@ mod tests {
                 }),
             },
         }
+    }
+
+    #[test]
+    fn a_chat_waits_for_a_model_in_use_and_the_refusal_says_what_to_do() {
+        let routing = crate::routing::RoutingConfig::default();
+        let wait = |failures: &[&str], in_use: &[String], queued| {
+            let failures: Vec<String> = failures.iter().map(|f| f.to_string()).collect();
+            busy_wait(&failures, in_use, queued, &routing).map(|wait| wait.as_secs())
+        };
+        let running = ["WORKSTATION is running Narrator".to_owned()];
+        assert_eq!(wait(&[], &running, false), Some(240));
+        // The machine's status can lag; its own refusal counts the same.
+        let refused = format!("a/b: capacity_busy: {}", crate::admission::MODEL_IN_USE);
+        assert_eq!(wait(&[&refused], &[], false), Some(240));
+        assert_eq!(wait(&[&refused], &[], true), Some(30));
+        let behind = format!(
+            "a/b: capacity_busy: {}",
+            crate::admission::BEHIND_QUEUED_WORK
+        );
+        assert_eq!(wait(&[&behind], &running, false), Some(600));
+        assert_eq!(wait(&["a/b: capacity_busy: full"], &[], false), Some(30));
+        assert_eq!(wait(&["a/b: failed to load"], &running, false), Some(30));
+        // Nothing to wait for: the request is refused at once.
+        assert_eq!(wait(&["a/b: unreachable"], &[], false), None);
+        assert_eq!(wait(&[], &[], false), None);
+        let message = in_use_message(&running, Duration::from_secs(240));
+        assert!(message.contains("WORKSTATION is running Narrator"));
+        assert!(message.contains("240 seconds. Try again when it finishes"));
     }
 
     #[tokio::test]
