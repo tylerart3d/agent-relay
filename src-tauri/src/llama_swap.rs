@@ -25,7 +25,7 @@ use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 
-const LLAMA_SWAP_VERSION: &str = "v282";
+const LLAMA_SWAP_VERSION: &str = "v287";
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an unload may take. A cache adapter writes the conversation to disk
