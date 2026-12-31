@@ -85,10 +85,11 @@ See [Auto routing](auto-routing.md) for configuration and compatibility rules.
 Policy belongs to the initiating Relay instance; machine availability belongs to
 and persists on the target host. A shared ordered approval list can be overridden
 per client. Existing clients default to Manual (`pinned`). Auto can cold-start on
-idle hosts. It cannot evict a foreground profile a user or a direct request
-loaded; it may replace a model that Auto itself loaded once that model has served
-nothing for five minutes (`AUTO_SWAP_IDLE`), so an agent pausing between steps
-keeps its model. Target-side lifecycle locks serialize readiness and
+idle hosts. It never evicts a model in use. A model that Auto itself loaded counts as
+free once it has served nothing for five minutes (`AUTO_SWAP_IDLE`). Any other loaded
+model may be replaced after 60 seconds (`SWAP_IDLE_AFTER`), only when no other machine
+can take the request without unloading one, so an agent pausing between steps keeps its
+model. See [Replacing an idle model](auto-routing.md#replacing-an-idle-model-2220). Target-side lifecycle locks serialize readiness and
 active-request registration. Off refuses every new request, named or Auto;
 only loads by hand still work. Off cancels no stream; it unloads the machine's models
 once admitted work finishes. Switching back On, or loading a chat model there by hand,
@@ -307,7 +308,9 @@ A worker in its own `resource_pool` (anything other than `default`) is an indepe
 service, like an isolated embedding service: it runs alongside the host's one foreground
 model and never blocks Auto, background OCR admission, or the idle-foreground release.
 Its llama-swap profile must sit in a non-exclusive group so loading it never evicts the
-foreground model. Relay loads a worker by requesting its `GET /health` through llama-swap,
+foreground model. A worker in the default pool shares the machine's memory with the text
+model: each replaces the other, never while a request is running, and a worker request
+waits up to 5 minutes for running replies. Relay loads a worker by requesting its `GET /health` through llama-swap,
 since a worker need not serve `/v1/models` (whisper.cpp's server does not). A worker whose metadata lists `text_to_speech` or `speech_to_text`
 also serves the client voice route `/clients/<client>/voice/v1/` with `GET models`,
 `GET audio/voices`, `GET audio/speech/voices`, `POST audio/speech` and
@@ -385,3 +388,5 @@ lets a waiting normal request take the next slot first, and `make_room` unloads 
 chat model for a background model without the 3-minute wait. The host decides both under
 its own locks; `reclaim.can_make_room` reports that its chat model is unused. See
 [Queued work](auto-routing.md#queued-work-2210).
+Routing version 10 (2.22.0) adds `reclaim.swap_idle`: the host's loaded model is unused,
+whoever loaded it, and `control/reserve-auto` for another model may replace it.

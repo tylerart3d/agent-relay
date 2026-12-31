@@ -977,7 +977,9 @@ export function ModelMenu() {
               ? "This machine is Off, so it takes no requests."
               : host.pinned_model_id
                 ? "Auto uses this chat model here, before other machines. Document reading and search models still run."
-                : "Auto uses each app's approved list."}
+                : host.loaded_model_id
+                  ? "Not pinned. The running model can be replaced when it is idle. Pick a model above to keep the machine on it."
+                  : "Not pinned. Auto uses each app's approved list."}
           </small>
         </section>
       )}
@@ -997,12 +999,14 @@ export function ModelMenu() {
               aria-label={`${model.display_name}${loaded ? ", running" : ""}${
                 cachedLoaded ? ", last seen running while host was online" : ""
               }${
-                selected ? ", selected for Manual harnesses" : ""
+                host.pinned_model_id === model.id
+                  ? ", pinned"
+                  : selected && !host.pinned_model_id ? ", used by Manual apps, not pinned" : ""
               }`}
               className={`model-option ${loaded ? "running" : ""} ${
                 cachedLoaded ? "cached-loaded" : ""
               } ${
-                selected ? "machine-selected" : ""
+                host.pinned_model_id === model.id ? "machine-selected" : ""
               }`}
               disabled={(voice ? !online : disabled) || actionBusy || pendingAction !== null}
               key={model.id}
@@ -1024,7 +1028,7 @@ export function ModelMenu() {
                   {cachedLoaded && <span className="model-state cached">Last seen</span>}
                   {host.pinned_model_id === model.id
                     ? <span className="model-state selected">Pinned</span>
-                    : selected && !host.pinned_model_id && <span className="model-state selected">Selected</span>}
+                    : selected && !host.pinned_model_id && <span>Used by Manual apps</span>}
                 </small>
               </span>
               <span className="model-indicators" aria-hidden="true">

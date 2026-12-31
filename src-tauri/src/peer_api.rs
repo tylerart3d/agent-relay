@@ -462,36 +462,18 @@ async fn proxy_worker_request(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    let endpoint = match state
+    let (endpoint, lease) = match state
         .llama_swap
-        .ready_upstream_endpoint(&model_id, &path_and_query)
+        .begin_worker_request(&model_id, &path_and_query)
         .await
     {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) => match state.llama_swap.load_model(&model_id, false).await {
-            Ok(outcome) if outcome.state == ControlState::Conflict => {
-                return (StatusCode::CONFLICT, outcome.message).into_response()
-            }
-            Ok(_) => match state
-                .llama_swap
-                .ready_upstream_endpoint(&model_id, &path_and_query)
-                .await
-            {
-                Ok(Some(endpoint)) => endpoint,
-                Ok(None) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "worker profile did not expose a ready endpoint",
-                    )
-                        .into_response()
-                }
-                Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
-            },
-            Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
-        },
-        Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
+        Ok(ready) => ready,
+        Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
     };
-    fleet_proxy::forward_streaming(&state.relay_client, method, headers, endpoint, body, None).await
+    let response =
+        fleet_proxy::forward_streaming(&state.relay_client, method, headers, endpoint, body, None)
+            .await;
+    fleet_proxy::hold_while_sending(response, lease)
 }
 
 #[derive(Default, Deserialize)]

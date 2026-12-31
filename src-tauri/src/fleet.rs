@@ -20,8 +20,10 @@ pub const PEER_LOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const PEER_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Peer protocol level: 3 slot reservations, 4 background reclaim, 5 holds and
 /// model-guarded unload, 6 lends, 7 side models beside the chat model, 8 pins,
-/// 9 queued work and making room for it.
-pub const ROUTING_VERSION: u8 = 9;
+/// 9 queued work and making room for it, 10 replacing an idle model whoever loaded it.
+pub const ROUTING_VERSION: u8 = 10;
+/// Peers from this version replace an idle model whoever loaded it.
+pub const SWAP_ROUTING_VERSION: u8 = 10;
 /// First protocol level that saves a pinned model.
 pub const PIN_ROUTING_VERSION: u8 = 8;
 /// First protocol level that loads a side model without displacing the chat model.
@@ -447,7 +449,13 @@ impl FleetService {
             local.reclaim.auto_idle = self
                 .admissions
                 .auto_idle(local.loaded_model_id.as_deref(), local.active_requests);
+            local.reclaim.swap_idle = self.admissions.swap_idle(local.loaded_model_id.as_deref());
+            let worker_loaded = local
+                .models
+                .iter()
+                .any(|m| Some(&m.id) == local.loaded_model_id.as_ref() && m.is_worker_service());
             local.reclaim.can_make_room = local.active_requests == 0
+                && (!worker_loaded || local.reclaim.swap_idle)
                 && self.admissions.quiet_for_lend()
                 && local.loaded_model_id.as_deref().is_some_and(|id| {
                     self.admissions.held_until(id).is_none()

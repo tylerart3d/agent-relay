@@ -15,6 +15,8 @@ struct AdmissionState {
     /// The model Auto loaded here; any other load clears it.
     auto_model: Option<String>,
     last_active: Option<Instant>,
+    /// Running requests, without those of services that run beside the loaded model.
+    foreground_active: u32,
     /// Time-limited holds that keep a loaded model resident (see `add_hold`).
     holds: HashMap<String, Hold>,
     /// The single active lend (see `start_lend`).
@@ -57,6 +59,17 @@ pub(crate) const AUTO_SWAP_IDLE: Duration = Duration::from_millis(200);
 pub(crate) const LEND_QUIET: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(crate) const LEND_QUIET: Duration = Duration::from_millis(200);
+
+/// The loaded model must be unused this long before Auto replaces it for a request
+/// that no other machine can take. Covers the short gaps between a narrator's
+/// requests and between an agent's steps, whoever loaded the model.
+#[cfg(not(test))]
+pub(crate) const SWAP_IDLE_AFTER: Duration = Duration::from_secs(60);
+#[cfg(test)]
+pub(crate) const SWAP_IDLE_AFTER: Duration = Duration::from_millis(200);
+
+/// Part of the refusals a request gets while the machine's own model is in use.
+pub(crate) const MODEL_IN_USE: &str = "the loaded model is in use or was just used";
 
 /// A waiting request asks again every half second; one that stopped asking has
 /// left or was served elsewhere.
@@ -101,6 +114,10 @@ pub struct ReclaimStatus {
     /// machine may unload it now.
     #[serde(default)]
     pub can_make_room: bool,
+    /// The loaded model has been unused for `SWAP_IDLE_AFTER`, whoever loaded it:
+    /// a request that no other machine can take may replace it.
+    #[serde(default)]
+    pub swap_idle: bool,
 }
 
 pub(crate) struct ReclaimLease {
@@ -210,7 +227,7 @@ impl Admissions {
                 state.normal_waiting = Some(now);
                 format!("capacity_busy: {BEHIND_QUEUED_WORK}")
             } else {
-                "capacity_busy: another model has reserved work".into()
+                format!("capacity_busy: {MODEL_IN_USE}")
             });
         }
         let active = entries
@@ -444,6 +461,7 @@ impl Admissions {
             lent_models: Vec::new(),
             lent_until_ms: None,
             can_make_room: false,
+            swap_idle: false,
         }
     }
 
@@ -626,6 +644,42 @@ impl Admissions {
         let mut state = self.0.lock().expect("admissions poisoned");
         state.prune();
         state.entries.values().all(|e| e.side) && state.reclaims.is_empty()
+    }
+
+    /// No work is reserved or running, apart from that of `beside`, the services
+    /// that run beside the loaded model.
+    pub(crate) fn foreground_idle(&self, beside: &[String]) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        state.foreground_active == 0
+            && state.reclaims.is_empty()
+            && state
+                .entries
+                .values()
+                .all(|e| e.side || beside.contains(&e.model))
+    }
+
+    pub(crate) fn set_foreground_active(&self, requests: u32) {
+        self.0
+            .lock()
+            .expect("admissions poisoned")
+            .foreground_active = requests;
+    }
+
+    /// True when nothing uses, reserves or holds `loaded` and nothing has run here
+    /// for `SWAP_IDLE_AFTER`.
+    pub(crate) fn swap_idle(&self, loaded: Option<&str>) -> bool {
+        let mut state = self.0.lock().expect("admissions poisoned");
+        state.prune();
+        loaded.is_some_and(|loaded| {
+            !state.held(loaded)
+                && state.foreground_active == 0
+                && state.reclaims.is_empty()
+                && !state.entries.values().any(|e| e.model == loaded)
+                && state
+                    .last_active
+                    .is_none_or(|at| at.elapsed() >= SWAP_IDLE_AFTER)
+        })
     }
 
     pub(crate) fn mark_active(&self) {

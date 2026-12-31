@@ -203,12 +203,15 @@ fabricates progress messages.
 
 Cold starts require no foreground model (including one still starting) and no
 active foreground requests on the target. CPU embedding services may continue
-alongside the new model. The target checks again under its lifecycle lock. Auto never evicts a foreground model a user or a direct request loaded; the opt-in background exception below drains safely first.
-One exception: a model that Auto itself cold-started becomes replaceable after
+alongside the new model. The target checks again under its lifecycle lock. Auto never
+evicts a model in use; see [Replacing an idle model](#replacing-an-idle-model-2220) for
+unused ones. The opt-in background exception below drains safely first.
+A model that Auto itself cold-started ranks with free machines after
 five minutes with no requests, reservations or reclaims. The target advertises
 this as `reclaim.auto_idle`; the initiator ranks such a host with cold starts,
 and the target re-checks ownership and idleness under its lifecycle lock before
-replacing it. Any explicit, manual or direct load takes ownership back. A harness
+replacing it. Any explicit, manual or direct load takes ownership back, and the model
+then follows the rules for other idle models. A harness
 launched from Relay in Auto asks its first candidate to prepare its model at
 launch (`control/prepare-auto` for a peer); failure only means the first request
 loads it. It may try another candidate after a readiness
@@ -384,6 +387,28 @@ Check memory first: on the M1 Max (64 GB), Qwen4 35B-A3B (34 GB) beside Granite
 Docling (3 GB idle, about 9 GB with 8 pages in flight) peaked at 44 GB wired with
 no swap, and the bot's warm first token went from 1.3 s to 3-3.7 s while Docling
 read pages.
+
+## Replacing an idle model (2.22.0)
+
+Auto may replace the model on a machine whoever loaded it: a person, a direct request, or
+a worker service without its own resource pool, such as a narrator.
+
+- The model must be unused for 60 seconds: no request running or reserved, no hold or
+  voice session, and no request ended in that time. The minute covers the gaps between a
+  narrator's requests and between an agent's steps. Services beside the model, such as
+  embeddings, do not count as its use. The machine reports this as `reclaim.swap_idle` and
+  checks it again under its lifecycle lock.
+- Such a machine comes after every machine that can take the request without unloading
+  someone's model. A pinned model still comes first on its own machine. Queued work
+  replaces an idle model only when no other machine can take it, even a busy one.
+- When every machine that could take a request has its model in use, the request waits up
+  to `busy_model_wait_seconds` (in `routing`, 30 to 3600, default 240). It then gets HTTP
+  429 `models_busy`, naming each machine and the model it runs, and what to do. Queued work
+  does not wait; it keeps its own retry.
+- Relay cuts off no reply or recording for this. A worker without its own resource pool
+  waits up to 5 minutes for running replies before it replaces the chat model.
+- The machine that runs the model needs routing version 10. An older one keeps a model
+  that was loaded by hand.
 
 ## Queued work (2.21.0)
 

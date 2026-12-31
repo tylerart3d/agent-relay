@@ -361,6 +361,43 @@ fn ready_clients(query: Option<&str>) -> Result<Vec<String>, String> {
     Ok(clients)
 }
 
+/// How long a request that found no slot may wait for one, or None when waiting would
+/// not help. Queued work is never cancelled for a chat, so a chat waits it out, and a
+/// chat waits for a model that is in use on the only machines that could take it.
+fn busy_wait(
+    failures: &[String],
+    in_use: &[String],
+    queued: bool,
+    routing: &crate::routing::RoutingConfig,
+) -> Option<Duration> {
+    let refused = |text: &str| failures.iter().any(|error| error.contains(text));
+    if in_use.is_empty() && !refused(": capacity_busy:") {
+        return None;
+    }
+    let mut wait = Duration::from_secs(30);
+    if !queued && refused(crate::admission::BEHIND_QUEUED_WORK) {
+        wait = wait.max(Duration::from_secs(routing.queued_work_wait_seconds));
+    }
+    // Each round asks every machine again, so one that fails to load its model is not
+    // made to try for the whole wait.
+    let failing = failures
+        .iter()
+        .any(|error| !error.contains(": capacity_busy:"));
+    if !queued && !failing && (!in_use.is_empty() || refused(crate::admission::MODEL_IN_USE)) {
+        wait = wait.max(Duration::from_secs(routing.busy_model_wait_seconds));
+    }
+    Some(wait)
+}
+
+fn in_use_message(in_use: &[String], waited: Duration) -> String {
+    format!(
+        "No machine is free for this message: {}. Relay waited {} seconds. Try again when it \
+         finishes, unload that model in Agent Relay, or turn on another machine.",
+        in_use.join("; "),
+        waited.as_secs()
+    )
+}
+
 /// `x-agentrelay-priority: background` marks queued work. `low` means the same.
 fn is_queued_work(headers: &HeaderMap) -> bool {
     headers
@@ -545,9 +582,20 @@ async fn worker_proxy_request(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    let endpoint = if state.fleet.is_local_host(&host_id) {
-        match local_upstream_endpoint(&state, &model_id, &path_and_query).await {
-            Ok(endpoint) => endpoint,
+    let (endpoint, lease) = if state.fleet.is_local_host(&host_id) {
+        if let Err(error) = state.fleet.require_local_available() {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "profile_unavailable",
+                error,
+            );
+        }
+        match state
+            .llama_swap
+            .begin_worker_request(&model_id, &path_and_query)
+            .await
+        {
+            Ok(ready) => ready,
             Err(error) => {
                 return openai_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -561,11 +609,29 @@ async fn worker_proxy_request(
             .fleet
             .peer_worker_endpoint(&host_id, &model_id, &path_and_query)
         {
-            Ok(endpoint) => endpoint,
+            Ok(endpoint) => (endpoint, None),
             Err(error) => return openai_error(StatusCode::NOT_FOUND, "unknown_host", error),
         }
     };
-    forward_streaming(&state.client, method, headers, endpoint, body, None).await
+    let response = forward_streaming(&state.client, method, headers, endpoint, body, None).await;
+    hold_while_sending(response, lease)
+}
+
+/// Keep `lease` until the whole response is sent or the client goes away.
+pub(crate) fn hold_while_sending(
+    response: Response,
+    lease: Option<crate::admission::SlotLease>,
+) -> Response {
+    let Some(lease) = lease else { return response };
+    response.map(|body| {
+        let mut data = body.into_data_stream();
+        Body::from_stream(async_stream::stream! {
+            let _lease = lease;
+            while let Some(item) = data.next().await {
+                yield item;
+            }
+        })
+    })
 }
 
 /// The speech route a voice request needs, or None when the path is not a speech route.
@@ -1479,6 +1545,11 @@ async fn client_proxy_request(
                 &requirements,
                 previous.as_deref(),
             );
+            let choices = if queued {
+                crate::routing::for_queued_work(choices, &current, &requirements)
+            } else {
+                choices
+            };
             // Only the first machine is asked to free itself, and only for queued work.
             let make_room = queued
                 .then(|| crate::routing::makes_room_for(&choices, &current, &requirements))
@@ -1523,17 +1594,16 @@ async fn client_proxy_request(
                 }
                 Err(failures) => failures,
             };
-            let busy = failures
-                .iter()
-                .any(|error| error.contains(": capacity_busy:"));
-            // Queued work is never cancelled for a chat, so a chat waits it out.
-            if !queued
-                && failures
-                    .iter()
-                    .any(|error| error.contains(crate::admission::BEHIND_QUEUED_WORK))
-            {
-                wait_limit = Duration::from_secs(current_routing.queued_work_wait_seconds);
-            }
+            // Queued work has its own retry; a person's request waits for the model.
+            let in_use = if queued {
+                Vec::new()
+            } else {
+                crate::routing::machines_in_use(&current_routing, &client, &current, &requirements)
+            };
+            let wait = busy_wait(&failures, &in_use, queued, &current_routing);
+            let busy = wait.is_some();
+            // A longer reason to wait, once seen, holds for the whole wait.
+            wait_limit = wait_limit.max(wait.unwrap_or_default());
             if busy && started.elapsed() < wait_limit {
                 if waiting.is_none() {
                     let guard = match state.fleet.routing_waiting.enter(&client) {
@@ -1578,7 +1648,7 @@ async fn client_proxy_request(
             );
             // Worded as an OpenAI context-length error so that clients compact
             // the conversation instead of retrying the same request.
-            let overflow = (failures.is_empty())
+            let overflow = (failures.is_empty() && !busy)
                 .then(|| {
                     crate::routing::context_overflow(
                         &current_routing,
@@ -1591,7 +1661,9 @@ async fn client_proxy_request(
             if let Some(limit) = overflow {
                 return context_length_exceeded(limit, requirements.min_context);
             }
-            let reason = if failures.is_empty() {
+            let reason = if !in_use.is_empty() {
+                in_use_message(&in_use, started.elapsed())
+            } else if failures.is_empty() {
                 crate::routing::rejection_message(
                     &current_routing,
                     &client,
@@ -3462,6 +3534,34 @@ mod tests {
                 }),
             },
         }
+    }
+
+    #[test]
+    fn a_chat_waits_for_a_model_in_use_and_the_refusal_says_what_to_do() {
+        let routing = crate::routing::RoutingConfig::default();
+        let wait = |failures: &[&str], in_use: &[String], queued| {
+            let failures: Vec<String> = failures.iter().map(|f| f.to_string()).collect();
+            busy_wait(&failures, in_use, queued, &routing).map(|wait| wait.as_secs())
+        };
+        let running = ["WORKSTATION is running Narrator".to_owned()];
+        assert_eq!(wait(&[], &running, false), Some(240));
+        // The machine's status can lag; its own refusal counts the same.
+        let refused = format!("a/b: capacity_busy: {}", crate::admission::MODEL_IN_USE);
+        assert_eq!(wait(&[&refused], &[], false), Some(240));
+        assert_eq!(wait(&[&refused], &[], true), Some(30));
+        let behind = format!(
+            "a/b: capacity_busy: {}",
+            crate::admission::BEHIND_QUEUED_WORK
+        );
+        assert_eq!(wait(&[&behind], &running, false), Some(600));
+        assert_eq!(wait(&["a/b: capacity_busy: full"], &[], false), Some(30));
+        assert_eq!(wait(&["a/b: failed to load"], &running, false), Some(30));
+        // Nothing to wait for: the request is refused at once.
+        assert_eq!(wait(&["a/b: unreachable"], &[], false), None);
+        assert_eq!(wait(&[], &[], false), None);
+        let message = in_use_message(&running, Duration::from_secs(240));
+        assert!(message.contains("WORKSTATION is running Narrator"));
+        assert!(message.contains("240 seconds. Try again when it finishes"));
     }
 
     #[tokio::test]
