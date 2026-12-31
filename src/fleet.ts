@@ -77,6 +77,8 @@ export interface HostStatus {
   loaded_models?: string[];
   /** The machine's manual-mode model; it survives idle unloads. */
   selected_model_id?: string | null;
+  /** The chat model the machine is pinned to (2.20.0 and later). */
+  pinned_model_id?: string | null;
   active_requests: number;
   memory_used_bytes: number | null;
   memory_total_bytes: number | null;

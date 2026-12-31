@@ -73,9 +73,8 @@ Launch requires an existing folder **on the machine running this CLI**. It opens
 a visible terminal with the selected harness; it is not remote code execution.
 Use `hermes`/`opencode` as launch names for their CLI variants. Service operations
 affect only local llama-swap. Stop/restart accept explicit `--force` for busy models.
-No command changes human-controlled machine availability. Off only
-keeps Auto away from a machine; `load`, `unload` and requests that name a model still
-work on it.
+No command changes human-controlled machine availability. A machine that is
+Off refuses every request; `load` and `unload` still work on it.
 
 The new operations use `POST /api/v1/manage`, an allowlisted, typed loopback-only
 API—not arbitrary Tauri command invocation. Tests cover argument construction,

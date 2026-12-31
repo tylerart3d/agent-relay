@@ -104,6 +104,21 @@ async fn set_host_availability(
     }
 }
 
+/// Pin a machine to one chat model, or clear the pin with no model.
+#[tauri::command]
+async fn set_host_pin(
+    host_id: String,
+    model_id: Option<String>,
+    fleet: tauri::State<'_, SharedFleetService>,
+    llama_swap: tauri::State<'_, SharedLlamaSwapSupervisor>,
+) -> Result<(), String> {
+    if fleet.is_local_host(&host_id) {
+        llama_swap.set_pinned_model(model_id.as_deref())
+    } else {
+        fleet.request_peer_pin(&host_id, model_id.as_deref()).await
+    }
+}
+
 #[tauri::command]
 fn get_telemetry_summary(
     range_hours: Option<u32>,
@@ -913,12 +928,14 @@ fn launch_cli(
     let harness = terminal::CliHarness::parse(&client)?;
     terminal::working_directory(directory.as_deref())?;
     let snapshot = fleet.snapshot();
-    let routing = fleet.routing_config()?;
     let routing_client = if client == "hermes" {
         "hermes_cli"
     } else {
         routing::canonical_client(&client)
     };
+    let routing = fleet
+        .routing_config()?
+        .resolved(routing_client, None, &snapshot);
     let policy = routing.policy(routing_client);
     let auto = policy.mode == routing::RouteMode::Auto;
     let auto_seed = if auto {
@@ -1340,6 +1357,7 @@ pub fn run() {
             get_route_choices,
             get_routing_waiting,
             set_host_availability,
+            set_host_pin,
             get_telemetry_summary,
             show_status_window,
             open_voice_session,
@@ -1430,6 +1448,7 @@ mod orchestration_tests {
                 loaded_model_id: Some("ornith".into()),
                 loaded_models: Vec::new(),
                 selected_model_id: None,
+                pinned_model_id: None,
                 active_requests: 0,
                 memory_used_bytes: None,
                 memory_total_bytes: None,

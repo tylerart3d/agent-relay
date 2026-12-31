@@ -26,6 +26,59 @@ OpenCode GUI and CLI share the `opencode` policy. Claude Code uses
 Loopback does not require authentication; a required client key can use
 `agentrelay-local`. Direct `/v1` host/model requests remain explicitly pinned.
 
+### Pinned machines (2.20.0)
+
+Each machine is on **Auto** or pinned to one chat model: open the machine's menu and
+use **Model for this machine**. The machine saves the pin in its own `fleet.json`
+(`pinned_model_id`) and advertises it, so every Relay follows it. Setting a pin loads
+and unloads nothing. Any foreground chat model on the machine can be pinned.
+
+![A machine menu with a pinned model](images/machine-pin.png)
+
+Relay decides in this order:
+
+1. A machine that is Off or offline is skipped.
+2. A pinned machine comes first, with its pinned model in place of the chat model the
+   client's list names there. The machine must be in the client's list. The pinned
+   model must pass the usual checks (API, images, context). It needs **Tools tested**
+   if the list has its own entry for it; otherwise the replaced entry's setting counts.
+3. Otherwise Auto uses the client's list on the other machines.
+
+Set `"pins_first": false` under `routing` (Settings → **Pinned machines first**) to
+leave pinned machines in their listed place. A Manual harness on a pinned machine uses
+the pin. A direct `host/model` request keeps the model it names.
+
+Pins only govern foreground chat models. Document readers, embeddings and other
+background or side models run as before. If the pinned model holds the machine's main
+slot, waiting background work is offered to that machine too; after 3 minutes of
+waiting, the machine unloads the pinned model when it is idle and unheld. A client
+that must keep its own chat model can set `"follow_pins": false` (Settings → **Follow
+machine pins**).
+
+Peers need `routing_version: 8` (2.20.0) to save a pin.
+
+### Model names (2.20.0)
+
+The same model has a different profile ID on each machine. A model name groups them:
+
+```json
+"routing": {
+  "model_groups": {
+    "coder": [
+      {"model": "gpu-host/coder-q4", "tools": true},
+      {"model": "studio/coder-mlx", "tools": true}
+    ]
+  }
+}
+```
+
+Add names in Settings → Advanced routing. `/clients/<client>/v1/models` lists them after
+`agentrelay`, and a client in either mode can request one. Relay then uses that name's
+list with the client's other settings, and picks a machine that is On. A machine
+pinned to a different chat model is skipped, because the request asked for this one.
+Names are 1-64 lowercase letters, digits, dots, dashes or underscores, starting with a
+letter. At most 32 are allowed.
+
 ### Clients defined in fleet.json (2.8.0)
 
 A program that is not a built-in harness can get its own Auto list without a code
@@ -196,14 +249,16 @@ without a valid sample. The manual Off switch is the reliable exclusion if
 hardware counters are unavailable. macOS peers can consume the Windows hint,
 but do not currently collect their own GPU-utilization counters.
 
-The **On/Off** switch beside each host persists on that host. Off means
-Auto does not use the machine: it loads nothing there, does not use a model that is
-already loaded, and does not borrow it. The shared voice address also skips it. A model
-picked by name or loaded by hand still loads and serves, from the tray, a Manual
-harness, a `host/model` request, or the CLI. Admitted work finishes normally; once it
-has, the host unloads its models to free memory. Nothing is cancelled. Switching back
-On, or using a chat model there by name, before then keeps it loaded. A peer older than
-2.19.0 still refuses all new work while Off. A second Relay GUI can change the switch remotely. There is no
+The **On/Off** switch beside each host persists on that host. Off overrides
+everything, pins included (2.20.0): the machine takes no request, from Auto, a Manual
+harness, or a `host/model` name, for any model or service on it. A request that names
+a model on a machine that is Off or offline goes to another On machine with the same
+profile ID, so a document reader or embedding model installed on two machines keeps
+working. Without one it fails with `host_unavailable` or `host_offline`. Loading and
+unloading by hand, from the tray or the CLI, still works while Off. Admitted work
+finishes normally; once it has, the host unloads its models to free memory. Nothing is
+cancelled. Switching back On, or loading a chat model there by hand, before then keeps
+it loaded. Versions 2.19.0 and 2.19.1 let named requests through while Off. A second Relay GUI can change the switch remotely. There is no
 availability mutation in `agentrelayctl` or the loopback management API.
 
 This is an operator workflow boundary, not authorization against malicious code:

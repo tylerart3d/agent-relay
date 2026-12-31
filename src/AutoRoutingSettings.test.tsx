@@ -57,6 +57,34 @@ it("saves preferred order for one client only", async () => {
   });
 });
 
+it("adds a model name with its own list and removes it", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<Harness initial={{ models: [], clients: {} }} save={save} />);
+  const add = screen.getByRole("button", { name: "Add name" }) as HTMLButtonElement;
+  await user.type(screen.getByLabelText("New model name"), "Bad Name");
+  expect(add.disabled).toBe(true);
+  await user.clear(screen.getByLabelText("New model name"));
+  await user.type(screen.getByLabelText("New model name"), "coder");
+  await user.click(add);
+  await user.selectOptions(screen.getByLabelText("Add approved model"), "m1-pro/m1-running");
+  expect(save).toHaveBeenLastCalledWith({ models: [], clients: {},
+    model_groups: { coder: [{ model: "m1-pro/m1-running", tools: false }] } });
+  await user.click(screen.getByRole("button", { name: "Remove name coder" }));
+  expect(save.mock.lastCall?.[0].model_groups).toEqual({});
+});
+
+it("lets one client ignore pins and changes the pin order", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const user = userEvent.setup();
+  render(<Harness initial={{ models: [], clients: {} }} save={save} />);
+  await user.click(screen.getByLabelText("Pinned machines first"));
+  expect(save.mock.lastCall?.[0].pins_first).toBe(false);
+  await user.selectOptions(screen.getByLabelText("Routing policy"), "openbot");
+  await user.click(screen.getByLabelText("Follow machine pins"));
+  expect(save.mock.lastCall?.[0].clients.openbot.follow_pins).toBe(false);
+});
+
 it("limits one client to one request at a time and can clear the limit", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
   const user = userEvent.setup();

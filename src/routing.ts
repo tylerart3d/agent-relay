@@ -4,8 +4,14 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 
 export interface ApprovedModel { model: string; tools: boolean }
-export interface ClientPolicy { mode: "pinned" | "auto"; models: ApprovedModel[] | null; minimum_context: number; prefer_order?: boolean; max_concurrent?: number | null; reasoning_effort?: ReasoningEffort | null; allow_request_temperature?: boolean; temperature?: number | null }
-export interface RoutingConfig { reclaimable_models?: string[]; models: ApprovedModel[]; clients: Record<string, ClientPolicy> }
+export interface ClientPolicy { mode: "pinned" | "auto"; models: ApprovedModel[] | null; minimum_context: number; prefer_order?: boolean; max_concurrent?: number | null; reasoning_effort?: ReasoningEffort | null; allow_request_temperature?: boolean; temperature?: number | null;
+  /** Off ignores machine pins; absent means on. */
+  follow_pins?: boolean }
+export interface RoutingConfig { reclaimable_models?: string[]; models: ApprovedModel[]; clients: Record<string, ClientPolicy>;
+  /** Model names any client may request; each lists the profiles that serve it. */
+  model_groups?: Record<string, ApprovedModel[]>;
+  /** Pinned machines are tried before unpinned ones; absent means on. */
+  pins_first?: boolean }
 export const defaultPolicy: ClientPolicy = { mode: "pinned", models: null, minimum_context: 65536 };
 export const canonicalClient = (client: string) => client === "opencode_cli" ? "opencode" : client;
 

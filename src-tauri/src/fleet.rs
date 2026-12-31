@@ -19,8 +19,10 @@ use crate::{
 pub const PEER_LOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const PEER_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Peer protocol level: 3 slot reservations, 4 background reclaim, 5 holds and
-/// model-guarded unload, 6 lends, 7 side models beside the chat model.
-pub const ROUTING_VERSION: u8 = 7;
+/// model-guarded unload, 6 lends, 7 side models beside the chat model, 8 pins.
+pub const ROUTING_VERSION: u8 = 8;
+/// First protocol level that saves a pinned model.
+pub const PIN_ROUTING_VERSION: u8 = 8;
 /// First protocol level that loads a side model without displacing the chat model.
 pub const SIDE_MODEL_ROUTING_VERSION: u8 = 7;
 /// Peers below this level ignore holds and the unload model guard.
@@ -152,12 +154,56 @@ impl FleetService {
         }
     }
 
-    /// The On/Off switch only governs Auto. Named models load and serve while Off.
+    pub(crate) fn set_local_pinned_model(&self, model_id: Option<&str>) {
+        let mut snapshot = self.snapshot.write().expect("fleet snapshot poisoned");
+        if let Some(local) = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == self.config.local_host_id)
+        {
+            local.pinned_model_id = model_id.map(str::to_owned);
+        }
+    }
+
+    pub(crate) async fn request_peer_pin(
+        &self,
+        host_id: &str,
+        model_id: Option<&str>,
+    ) -> Result<(), String> {
+        let snapshot = self.snapshot();
+        let host = snapshot
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| format!("{host_id} is not in the fleet"))?;
+        if host.routing_version < PIN_ROUTING_VERSION {
+            return Err(format!(
+                "{} needs a newer Agent Relay to pin a model",
+                host.display_name
+            ));
+        }
+        let response = self
+            .control_client
+            .post(self.peer_control_endpoint(host_id, "pin")?)
+            .json(&serde_json::json!({"model_id": model_id}))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("Could not change the pin: {}", response.status()));
+        }
+        self.refresh().await;
+        Ok(())
+    }
+
+    /// Off overrides everything: the machine serves no request, named or Auto. Its
+    /// owner can still load and unload models there by hand.
     pub(crate) fn require_local_available(&self) -> Result<(), String> {
         if self.local_peer_status().available {
             Ok(())
         } else {
-            Err("This machine is Off for Auto. Turn it on in Agent Relay.".into())
+            Err("This machine is Off. Turn it on in Agent Relay.".into())
         }
     }
 
@@ -271,6 +317,7 @@ impl FleetService {
                 if host.id == config.local_host_id {
                     status.available = config.available;
                     status.selected_model_id = config.selected_model_id.clone();
+                    status.pinned_model_id = config.pinned_model_id.clone();
                 } else {
                     status.routing_version = 0;
                 }
@@ -720,6 +767,7 @@ impl FleetService {
                 .map(|host| host.loaded_models.clone())
                 .unwrap_or_default(),
             selected_model_id: local.and_then(|host| host.selected_model_id.clone()),
+            pinned_model_id: local.and_then(|host| host.pinned_model_id.clone()),
             active_requests: local.map(|host| host.active_requests).unwrap_or_default(),
             memory_used_bytes: local.and_then(|host| host.memory_used_bytes),
             memory_total_bytes: local.and_then(|host| host.memory_total_bytes),
@@ -1209,6 +1257,7 @@ fn initial_host_status(host: &HostConfig, local_host_id: &str) -> HostStatus {
         loaded_model_id: None,
         loaded_models: Vec::new(),
         selected_model_id: None,
+        pinned_model_id: None,
         active_requests: 0,
         memory_used_bytes: None,
         memory_total_bytes: None,
@@ -1238,6 +1287,7 @@ fn online_status(host: &HostConfig, peer: PeerStatusResponse) -> HostStatus {
         loaded_model_id: peer.loaded_model_id,
         loaded_models: peer.loaded_models,
         selected_model_id: peer.selected_model_id,
+        pinned_model_id: peer.pinned_model_id,
         active_requests: peer.active_requests,
         memory_used_bytes: peer.memory_used_bytes,
         memory_total_bytes: peer.memory_total_bytes,

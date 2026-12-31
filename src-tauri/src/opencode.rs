@@ -952,6 +952,7 @@ mod tests {
             loaded_model_id: None,
             loaded_models: Vec::new(),
             selected_model_id: None,
+            pinned_model_id: None,
             active_requests: 0,
             memory_used_bytes: None,
             memory_total_bytes: None,

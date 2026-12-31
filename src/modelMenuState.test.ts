@@ -18,6 +18,10 @@ describe("machineModel", () => {
     expect(machineModel(machine("chandra"), "workstation/qwen")?.id).toBe("chandra");
   });
 
+  it("uses the machine's pin over its selection", () => {
+    expect(machineModel({ ...machine("chandra"), pinned_model_id: "qwen" }, null)?.id).toBe("qwen");
+  });
+
   it("falls back to the saved profile when the machine reports no selection", () => {
     expect(machineModel(machine(null), "workstation/qwen")?.id).toBe("qwen");
     expect(machineModel(machine(null), "m1-pro/qwen")).toBeNull();

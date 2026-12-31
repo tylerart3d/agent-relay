@@ -379,20 +379,11 @@ async fn comfy_proxy_request(
     }
 
     let snapshot = state.fleet.snapshot();
-    let Some(host) = snapshot.hosts.iter().find(|host| host.id == host_id) else {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "unknown_host",
-            format!("unknown fleet host: {host_id}"),
-        );
+    let host = match crate::routing::named_host(&snapshot, &host_id, &model_id) {
+        Ok(host) => host,
+        Err((code, error)) => return named_host_error(code, error),
     };
-    if host.connection == ConnectionState::Offline {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_offline",
-            format!("{} is offline", host.display_name),
-        );
-    }
+    let host_id = host.id.clone();
     let Some(profile) = host.models.iter().find(|profile| profile.id == model_id) else {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -473,20 +464,11 @@ async fn worker_proxy_request(
     }
 
     let snapshot = state.fleet.snapshot();
-    let Some(host) = snapshot.hosts.iter().find(|host| host.id == host_id) else {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "unknown_host",
-            format!("unknown fleet host: {host_id}"),
-        );
+    let host = match crate::routing::named_host(&snapshot, &host_id, &model_id) {
+        Ok(host) => host,
+        Err((code, error)) => return named_host_error(code, error),
     };
-    if host.connection == ConnectionState::Offline {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_offline",
-            format!("{} is offline", host.display_name),
-        );
-    }
+    let host_id = host.id.clone();
     let Some(profile) = host.models.iter().find(|profile| profile.id == model_id) else {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -1269,35 +1251,53 @@ async fn client_models(State(state): State<ProxyState>, Path(client): Path<Strin
                 .iter()
                 .find(|host| host.id == host_id)
                 .map(|host| {
-                    host.connection != ConnectionState::Offline
+                    host.available
+                        && host.connection != ConnectionState::Offline
                         && host.loaded_model_id.as_deref() == Some(model_id)
                 })
         })
         .unwrap_or(false);
 
+    let mut groups = Vec::new();
     if let Ok(routing) = state.fleet.routing_config() {
         let policy = routing.policy(&client);
+        let needs = crate::routing::Requirements {
+            capability: if client == "codex" {
+                ProfileCapability::Responses
+            } else if client == "claude_code" {
+                ProfileCapability::AnthropicMessages
+            } else {
+                ProfileCapability::Chat
+            },
+            vision: false,
+            tools: false,
+            context: policy.minimum_context,
+            min_context: policy.minimum_context,
+        };
+        let ready = |group: Option<&str>| {
+            let resolved = routing.resolved(&client, group, &snapshot);
+            !crate::routing::candidates(&resolved, &client, &snapshot, &needs, None).is_empty()
+        };
         if policy.mode == crate::routing::RouteMode::Auto {
-            let needs = crate::routing::Requirements {
-                capability: if client == "codex" {
-                    ProfileCapability::Responses
-                } else if client == "claude_code" {
-                    ProfileCapability::AnthropicMessages
-                } else {
-                    ProfileCapability::Chat
-                },
-                vision: false,
-                tools: false,
-                context: policy.minimum_context,
-                min_context: policy.minimum_context,
-            };
-            online =
-                !crate::routing::candidates(&routing, &client, &snapshot, &needs, None).is_empty();
+            online = ready(None);
         }
+        groups = routing
+            .model_groups
+            .keys()
+            .map(|name| ProxyModel {
+                id: name.clone(),
+                object: "model",
+                created: 0,
+                owned_by: "agentrelay".into(),
+                display_name: name.clone(),
+                runtime: "routed".into(),
+                online: ready(Some(name)),
+            })
+            .collect();
     }
     Json(ModelsResponse {
         object: "list",
-        data: vec![ProxyModel {
+        data: std::iter::once(ProxyModel {
             id: ROUTED_MODEL_ID.to_owned(),
             object: "model",
             created: 0,
@@ -1305,7 +1305,9 @@ async fn client_models(State(state): State<ProxyState>, Path(client): Path<Strin
             display_name: "Agent Relay".into(),
             runtime: "routed".into(),
             online,
-        }],
+        })
+        .chain(groups)
+        .collect(),
     })
     .into_response()
 }
@@ -1333,7 +1335,14 @@ async fn client_proxy_request(
             )
         }
     };
-    let policy = routing.policy(&client);
+    // A request may name a model group instead of the client's own route.
+    let group = (is_generation_path(&path)
+        && (crate::routing::is_builtin_client(&client) || routing.is_config_client(&client)))
+    .then(|| routing.requested_group(&bytes))
+    .flatten();
+    let policy = routing
+        .resolved(&client, group.as_deref(), &snapshot)
+        .policy(&client);
     let auto = policy.mode == crate::routing::RouteMode::Auto;
     let request_started = Instant::now();
     let record = |outcome: &str, chosen: Option<&str>, detail: Vec<String>| {
@@ -1378,7 +1387,11 @@ async fn client_proxy_request(
         let mut waiting = None;
         let selected = loop {
             let current = state.fleet.snapshot();
-            let current_routing = match state.fleet.routing_config() {
+            let current_routing = match state
+                .fleet
+                .routing_config()
+                .map(|c| c.resolved(&client, group.as_deref(), &current))
+            {
                 Ok(c) if c.policy(&client).mode == crate::routing::RouteMode::Auto => c,
                 _ => {
                     record("routing_changed", None, Vec::new());
@@ -1751,6 +1764,15 @@ struct TargetRequest {
     client_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+fn named_host_error(code: &'static str, error: String) -> Response {
+    let status = if code == "unknown_host" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    openai_error(status, code, error)
+}
+
 async fn proxy_target_request(
     state: &ProxyState,
     mut request: TargetRequest,
@@ -1758,20 +1780,18 @@ async fn proxy_target_request(
     model_id: String,
 ) -> Response {
     let snapshot = state.fleet.snapshot();
-    let Some(host) = snapshot.hosts.iter().find(|host| host.id == host_id) else {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "unknown_host",
-            format!("unknown fleet host: {host_id}"),
-        );
+    // An Auto request holds a reservation on its host, which checks Off itself.
+    let reserved = request.reservation.is_some();
+    let found = match snapshot.hosts.iter().find(|h| h.id == host_id) {
+        Some(host) if reserved && host.connection != ConnectionState::Offline => Ok(host),
+        _ if reserved => Err(("host_offline", format!("{host_id} is offline"))),
+        _ => crate::routing::named_host(&snapshot, &host_id, &model_id),
     };
-    if host.connection == ConnectionState::Offline {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "host_offline",
-            format!("{} is offline", host.display_name),
-        );
-    }
+    let host = match found {
+        Ok(host) => host,
+        Err((code, error)) => return named_host_error(code, error),
+    };
+    let host_id = host.id.clone();
     let Some(profile) = host.models.iter().find(|model| model.id == model_id) else {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -2534,6 +2554,7 @@ async fn local_upstream_endpoint(
     model_id: &str,
     path_and_query: &str,
 ) -> Result<String, String> {
+    state.fleet.require_local_available()?;
     if let Some(endpoint) = state
         .llama_swap
         .ready_upstream_endpoint(model_id, path_and_query)

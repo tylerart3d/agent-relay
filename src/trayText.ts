@@ -34,10 +34,10 @@ export function hostMemory(host: HostStatus): string | null {
 /** One plain line about what a machine is doing. */
 export function hostSummary(host: HostStatus): string {
   if (host.connection === "offline") return "Offline";
-  // Off only keeps Auto away; a model someone picked still runs here.
+  // A model loaded by hand can still sit here while Off.
   if (host.available === false) {
     const names = runningModels(host);
-    return names.length ? `${names.join(" + ")} · off for Auto` : "Off for Auto";
+    return names.length ? `${names.join(" + ")} · off` : "Off";
   }
   if (host.gpu_activity?.busy && Date.now() - host.gpu_activity.sampled_at_ms <= 90_000) {
     return "GPU busy with another app · Auto uses other machines";
@@ -46,8 +46,10 @@ export function hostSummary(host: HostStatus): string {
     return `Switching models · finishing ${host.reclaim.active_requests} request${host.reclaim.active_requests === 1 ? "" : "s"}`;
   }
   const running = runningModels(host);
-  if (running.length === 0) return "Idle";
+  const pin = host.pinned_model_id;
+  if (running.length === 0) return pin ? `Idle · pinned to ${modelName(host, pin)}` : "Idle";
   const parts = [running.join(" + ")];
+  if (pin) parts.push(host.loaded_model_id === pin ? "pinned" : `pinned to ${modelName(host, pin)}`);
   if (host.reclaim?.held_until_ms) {
     const until = new Date(host.reclaim.held_until_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     parts.push(`held until ${until}`);

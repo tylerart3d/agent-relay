@@ -521,6 +521,9 @@ pub struct HostStatus {
     /// Survives idle unloads; Manual harnesses use it. Auto loads never change it.
     #[serde(default)]
     pub selected_model_id: Option<String>,
+    /// The chat model the machine is pinned to; Auto uses no other chat model there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model_id: Option<String>,
     pub active_requests: u32,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
@@ -657,6 +660,9 @@ pub struct PeerStatusResponse {
     pub loaded_models: Vec<String>,
     #[serde(default)]
     pub selected_model_id: Option<String>,
+    /// The chat model the machine is pinned to; Auto uses no other chat model there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model_id: Option<String>,
     #[serde(default)]
     pub active_requests: u32,
     pub memory_used_bytes: Option<u64>,
