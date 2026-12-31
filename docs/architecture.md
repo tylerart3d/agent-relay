@@ -89,10 +89,9 @@ idle hosts. It cannot evict a foreground profile a user or a direct request
 loaded; it may replace a model that Auto itself loaded once that model has served
 nothing for five minutes (`AUTO_SWAP_IDLE`), so an agent pausing between steps
 keeps its model. Target-side lifecycle locks serialize readiness and
-active-request registration. Off keeps Auto away from the machine: Auto neither
-loads a model there nor uses one that is loaded. Requests and loads that name the
-model work as usual. Off cancels no stream; it unloads the machine's models once
-admitted work finishes. Switching back On, or using a chat model there by name,
+active-request registration. Off refuses every new request, named or Auto;
+only loads by hand still work. Off cancels no stream; it unloads the machine's models
+once admitted work finishes. Switching back On, or loading a chat model there by hand,
 cancels that release. A harness launched from Relay in
 Auto starts loading its first eligible model at launch, under the same rules.
 
@@ -158,7 +157,8 @@ the selection with a non-forced load when nothing else is loaded. It never
 replaces a different loaded foreground model; it returns
 `manual_model_unavailable` (HTTP 409) naming both models. CPU services such as
 embeddings do not occupy the machine. An offline machine refuses manual
-work; an Off machine accepts it. The host menu marks each machine's selection **Selected**.
+work, and so does an Off machine. A pinned machine uses its pinned model instead of
+the selected one; see [Pinned machines](auto-routing.md#pinned-machines-2200). The host menu marks each machine's selection **Selected**.
 Changing it affects every Manual harness on that machine; harness context
 windows written at connect time are not rewritten until the harness is routed
 again.
@@ -167,7 +167,7 @@ again.
 
 Profiles are displayed as a flat, host-first list. Runtime variants remain distinct. Text model IDs use `<host>/<profile>`, for example `gpu-host/coding-vllm` or `studio/reasoning-mlx`. Every profile advertises its workload kind, capabilities, lifecycle adapter, and resource pool. Hermes and OpenCode only see compatible text profiles; ComfyUI workflow profiles use a separate queue-oriented route.
 
-`GET /v1/models` returns the cached union of compatible text profiles. The client-scoped `/clients/hermes/v1/models` and `/clients/opencode/v1/models` endpoints each return one virtual `agentrelay` model. Agent Relay resolves that alias through the initiating machine's saved route; Pinned routes fail explicitly when their target is unavailable. Auto routes use the approved-model policy described in [Auto routing](auto-routing.md).
+`GET /v1/models` returns the cached union of compatible text profiles. The client-scoped `/clients/hermes/v1/models` and `/clients/opencode/v1/models` endpoints return one virtual `agentrelay` model and any configured [model names](auto-routing.md#model-names-2200). Agent Relay resolves that alias through the initiating machine's saved route; Pinned routes fail explicitly when their target is unavailable. Auto routes use the approved-model policy described in [Auto routing](auto-routing.md).
 
 The proxy removes the host qualifier and forwards text inference through
 llama-swap's normal model-dispatch endpoint, retaining the rewritten local

@@ -147,6 +147,7 @@ pub async fn serve(
         .route("/api/v1/status", get(status))
         .route("/api/v1/control/load", post(load_model))
         .route("/api/v1/control/availability", post(set_availability))
+        .route("/api/v1/control/pin", post(set_pin))
         .route("/api/v1/control/prepare-auto", post(prepare_auto))
         .route("/api/v1/control/reserve-auto", post(reserve_auto))
         .route("/api/v1/control/release-auto", post(release_auto))
@@ -259,11 +260,8 @@ async fn proxy_request(
         Some(query) => format!("{path}?{query}"),
         None => path,
     };
-    // Off keeps Auto away; a request that names its model is served.
-    if headers.contains_key("x-agentrelay-auto") {
-        if let Err(error) = state.fleet.require_local_available() {
-            return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
-        }
+    if let Err(error) = state.fleet.require_local_available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
     }
     let bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
         Ok(bytes) => bytes.to_vec(),
@@ -368,6 +366,9 @@ async fn proxy_comfy_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if let Err(error) = state.fleet.require_local_available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+    }
     if !fleet_proxy::comfy_path_allowed(&path, &method) {
         return (
             StatusCode::NOT_FOUND,
@@ -435,6 +436,9 @@ async fn proxy_worker_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if let Err(error) = state.fleet.require_local_available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+    }
     if !fleet_proxy::worker_path_allowed(&path, &method) {
         return (
             StatusCode::NOT_FOUND,
@@ -823,6 +827,11 @@ mod tests {
 }
 
 #[derive(Deserialize)]
+struct PinRequest {
+    model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct AvailabilityRequest {
     available: bool,
 }
@@ -870,6 +879,19 @@ async fn release_auto(
         .admissions
         .release_pending(&request.reservation);
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn set_pin(
+    State(state): State<PeerServerState>,
+    Json(request): Json<PinRequest>,
+) -> Response {
+    match state
+        .llama_swap
+        .set_pinned_model(request.model_id.as_deref())
+    {
+        Ok(()) => Json(serde_json::json!({"pinned_model_id": request.model_id})).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
 }
 
 // Deliberately absent from agentrelayctl and loopback management actions.

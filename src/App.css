@@ -1822,3 +1822,6 @@ body.platform-windows.tray-window {
 .tray-settings .auto-routing-settings legend { font-size: 0.6rem; }
 :root[data-resolved-theme="light"] .tray-config-client .tray-harness-open:hover { border-color: inherit; color: inherit; background: inherit; }
 .auto-option .model-meta { text-transform: none; }
+.machine-pin small { color: #71808d; font-size: 0.6rem; line-height: 1.35; }
+.auto-routing-settings input[type="text"] { width: 100%; box-sizing: border-box; color: inherit; background: var(--surface, #17222a); border: 1px solid #56616a; border-radius: 6px; padding: 6px; font-size: inherit; }
+:root[data-resolved-theme="light"] .auto-routing-settings input[type="text"] { background: #f2f5f7; }

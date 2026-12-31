@@ -307,6 +307,7 @@ mod tests {
             loaded_model_id: Some("qwen".into()),
             loaded_models: Vec::new(),
             selected_model_id: None,
+            pinned_model_id: None,
             models: vec![ModelProfile {
                 priority: Default::default(),
                 id: "qwen".into(),

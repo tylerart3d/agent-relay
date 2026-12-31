@@ -70,8 +70,8 @@ pub struct LlamaSwapSupervisor {
     /// Shared so a detached cold start can own the lock after its requester leaves.
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     availability_update: Mutex<()>,
-    /// Counts loads and requests that named a foreground model, so a pending
-    /// Off release never unloads a model someone chose after switching Off.
+    /// Counts loads by hand of a foreground model, so a pending Off release never
+    /// unloads a model someone chose after switching Off.
     named_uses: AtomicU64,
     pub(crate) admissions: Arc<crate::admission::Admissions>,
     background_wait: Mutex<BackgroundWait>,
@@ -325,8 +325,8 @@ impl LlamaSwapSupervisor {
         }
     }
 
-    /// Switch Auto use of the machine On or Off. Off also frees memory in the
-    /// background once running requests finish. Named models still load and serve.
+    /// Switch the machine On or Off. Off admits no new request and frees memory in
+    /// the background once running ones finish. Loading by hand still works.
     pub(crate) async fn switch_availability(
         self: &Arc<Self>,
         available: bool,
@@ -753,14 +753,8 @@ impl LlamaSwapSupervisor {
         path: &str,
         auto: bool,
     ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), String> {
-        if !auto {
-            self.note_named_use(model_id);
-        }
         let guard = self.lifecycle.clone().lock_owned().await;
-        // Off only keeps Auto away; a request that names its model is served.
-        if auto {
-            self.fleet.require_local_available()?;
-        }
+        self.fleet.require_local_available()?;
         if auto
             && self
                 .local_host_status()?
@@ -1085,6 +1079,23 @@ impl LlamaSwapSupervisor {
             eprintln!("failed to save the selected model: {error}");
         }
         self.fleet.set_local_selected_model(model_id);
+    }
+
+    /// Pin this machine to one chat model, or clear the pin. Nothing loads or unloads.
+    pub(crate) fn set_pinned_model(&self, model_id: Option<&str>) -> Result<(), String> {
+        if let Some(id) = model_id {
+            let local = self.local_host_status()?;
+            if !local
+                .models
+                .iter()
+                .any(|m| m.id == id && m.is_manual_chat_model())
+            {
+                return Err(format!("{id} is not a chat model on this machine"));
+            }
+        }
+        config::set_pinned_model(&self.config_dir, model_id)?;
+        self.fleet.set_local_pinned_model(model_id);
+        Ok(())
     }
 
     pub async fn reload_model(
@@ -3438,18 +3449,16 @@ mod tests {
             .prepare_inference("qwen", "v1/chat/completions", true)
             .await
             .is_err());
-        // A named model still serves, and still loads after an unload.
+        // Off refuses a named model too, loaded or not. Its owner can still load one.
         for cold in [false, true] {
             loaded.store(!cold, Ordering::SeqCst);
             supervisor.sync_inventory().await.unwrap();
-            drop(
-                supervisor
-                    .prepare_inference("qwen", "v1/chat/completions", false)
-                    .await
-                    .unwrap(),
-            );
+            assert!(supervisor
+                .prepare_inference("qwen", "v1/chat/completions", false)
+                .await
+                .is_err());
         }
-        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
         supervisor.load_model("qwen", false).await.unwrap();
         let restored = FleetConfig::load_or_create(&directory, "WORKSTATION").unwrap();
         assert!(!restored.available);

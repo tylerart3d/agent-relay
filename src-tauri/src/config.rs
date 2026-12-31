@@ -61,6 +61,9 @@ pub struct FleetConfig {
     /// loads a chat model here. Manual harnesses on any Relay use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// The chat model this machine is pinned to. Auto uses no other chat model here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model_id: Option<String>,
     #[serde(default)]
     pub routing: crate::routing::RoutingConfig,
     pub hosts: Vec<HostConfig>,
@@ -231,6 +234,7 @@ impl FleetConfig {
             schema_version: 2,
             available: true,
             selected_model_id: None,
+            pinned_model_id: None,
             routing: Default::default(),
             local_host_id,
             poll_interval_seconds: 5,
@@ -603,6 +607,18 @@ pub(crate) fn set_selected_model(config_dir: &Path, model_id: &str) -> Result<()
         return Ok(());
     }
     config.selected_model_id = Some(model_id.to_owned());
+    write_config(&path, &config)
+}
+
+/// Pin this machine to one chat model, or clear the pin.
+pub(crate) fn set_pinned_model(config_dir: &Path, model_id: Option<&str>) -> Result<(), String> {
+    let _guard = lock_config_updates()?;
+    let path = config_dir.join(CONFIG_FILE_NAME);
+    let mut config = read_config(&path)?;
+    if config.pinned_model_id.as_deref() == model_id {
+        return Ok(());
+    }
+    config.pinned_model_id = model_id.map(str::to_owned);
     write_config(&path, &config)
 }
 

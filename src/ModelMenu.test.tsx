@@ -217,7 +217,41 @@ describe("ModelMenu controls", () => {
     expect(within(section).getByText(/also changes the model for OpenBot/)).toBeTruthy();
   });
 
-  it("lets a person pick and load models on a machine that is off for Auto", async () => {
+  it("pins a machine to a model and returns it to Auto", async () => {
+    const fleet = testFleet();
+    const workstation = fleet.hosts.find((host) => host.id === "workstation")!;
+    workstation.routing_version = 8;
+    workstation.reclaim = { models: ["workstation-2"], target: null, active_requests: 0, reserved: false };
+    const original = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_fleet_snapshot") return structuredClone(fleet);
+      if (command === "set_host_pin") {
+        workstation.pinned_model_id = (args as { modelId: string | null }).modelId;
+        return undefined;
+      }
+      return original(command, args);
+    });
+    const user = userEvent.setup();
+    render(<ModelMenu />);
+    await waitFor(() => expect(tauri.listeners.has("model-menu-opened")).toBe(true));
+    openModelMenu("workstation", 70);
+
+    const pin = await screen.findByLabelText("Model for this machine");
+    // A background document reader is not a chat model to pin.
+    expect(within(pin).queryByRole("option", { name: "Pinned: Workstation Model 2" })).toBeNull();
+    await user.selectOptions(pin, "workstation-3");
+    expect(tauri.invoke).toHaveBeenCalledWith("set_host_pin", { hostId: "workstation", modelId: "workstation-3" });
+    await waitFor(() => expect((pin as HTMLSelectElement).value).toBe("workstation-3"));
+    await user.selectOptions(pin, "");
+    expect(tauri.invoke).toHaveBeenCalledWith("set_host_pin", { hostId: "workstation", modelId: null });
+
+    // An older machine cannot save a pin, so it offers none.
+    openModelMenu("m1-pro", 71);
+    await screen.findByRole("menuitem", { name: /^M1 Running/ });
+    expect(screen.queryByLabelText("Model for this machine")).toBeNull();
+  });
+
+  it("lets a person pick and load models on a machine that is Off", async () => {
     const fleet = testFleet();
     fleet.hosts.find((host) => host.id === "m1-pro")!.available = false;
     const original = tauri.invoke.getMockImplementation()!;
@@ -229,7 +263,7 @@ describe("ModelMenu controls", () => {
     openModelMenu("connector:opencode", 26);
 
     const section = await screen.findByRole("region", { name: "M1 Pro" });
-    expect(within(section).getByText("Off for Auto")).toBeTruthy();
+    expect(within(section).getByText("Off")).toBeTruthy();
     await pickMachineModel(user, "M1 Pro", /M1 Running on M1 Pro/);
     await waitFor(() =>
       expect(tauri.invoke).toHaveBeenCalledWith("connect_opencode_model", {

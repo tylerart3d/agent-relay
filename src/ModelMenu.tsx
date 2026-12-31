@@ -22,7 +22,7 @@ import type {
 import { measureMenuHeight } from "./menuSizing";
 import { useNotice } from "./notices";
 import { qualifiedName } from "./trayText";
-import { getModelOptionState, machineModel, manualSharers } from "./modelMenuState";
+import { getModelOptionState, machineModel, manualSharers, pinnableModels } from "./modelMenuState";
 import { HARNESS_EFFORTS, effortBudget, effortLabel, formatBudget, resolveEffort } from "./inference";
 
 // Backend client names for the CLI launchers.
@@ -527,6 +527,22 @@ export function ModelMenu() {
     [readSnapshot],
   );
 
+  const pinModel = useCallback(
+    async (host: HostStatus, modelId: string | null) => {
+      setActionBusy(true);
+      try {
+        await invoke("set_host_pin", { hostId: host.id, modelId });
+        setActionError(null);
+        await readSnapshot();
+      } catch (reason) {
+        setActionError(String(reason));
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [readSnapshot],
+  );
+
   const unloadModel = useCallback(
     async (host: HostStatus) => {
       setActionBusy(true);
@@ -717,13 +733,14 @@ export function ModelMenu() {
             // A launch draft's model becomes the machine's selection when it launches.
             const current = (launches && chosen && selectedProfile) || saved;
             const running = online && current !== null && machine.loaded_model_id === current.id;
-            const expanded = expandedMachine === machine.id;
+            const pinned = pinnableModels(machine).some((model) => model.id === machine.pinned_model_id);
+            const expanded = expandedMachine === machine.id && !pinned;
             const sharers = manualSharers(machine.id, otherHarnesses);
             return (
               <section className="connector-machine" key={machine.id} aria-label={machine.display_name}>
                 <h3>
                   {machine.display_name}
-                  <small>{!online ? "Offline" : machine.available === false ? "Off for Auto" : ""}</small>
+                  <small>{!online ? "Offline" : machine.available === false ? "Off" : machine.pinned_model_id ? "Pinned" : ""}</small>
                 </h3>
                 <button
                   aria-label={`${machine.display_name}: ${current?.display_name ?? "no model selected"}${
@@ -761,7 +778,8 @@ export function ModelMenu() {
                 <button
                   aria-expanded={expanded}
                   className="machine-change"
-                  disabled={connectorBusy || !online}
+                  disabled={connectorBusy || !online || pinned}
+                  title={pinned ? "Change the pin in the machine's own menu" : undefined}
                   onClick={() => setExpandedMachine(expanded ? null : machine.id)}
                 >
                   {expanded ? "Hide models" : current ? "Change model" : "Choose a model"}
@@ -911,6 +929,7 @@ export function ModelMenu() {
   const online = host.connection !== "offline";
   const localHost = host.id === fleet?.local_host_id;
   const stopped = host.llama_swap.state === "stopped";
+  const pinnable = pinnableModels(host);
 
   return (
     <main className={shellClass} ref={shellRef}>
@@ -933,6 +952,35 @@ export function ModelMenu() {
           </span>
         </div>
       </header>
+
+      {pinnable.length > 0 && (
+        <section className="connector-inference machine-pin" aria-label={`${host.display_name} pin`}>
+          <label>
+            <span>Model for this machine</span>
+            <select
+              aria-label="Model for this machine"
+              disabled={!online || actionBusy || pendingAction !== null}
+              value={host.pinned_model_id ?? ""}
+              onChange={(event) => void pinModel(host, event.currentTarget.value || null)}
+            >
+              <option value="">Auto: Relay picks</option>
+              {host.pinned_model_id && !pinnable.some((model) => model.id === host.pinned_model_id) && (
+                <option value={host.pinned_model_id}>Pinned: {host.pinned_model_id} (missing)</option>
+              )}
+              {pinnable.map((model) => (
+                <option key={model.id} value={model.id}>Pinned: {model.display_name}</option>
+              ))}
+            </select>
+          </label>
+          <small>
+            {host.available === false
+              ? "This machine is Off, so it takes no requests."
+              : host.pinned_model_id
+                ? "Auto uses this chat model here, before other machines. Document reading and search models still run."
+                : "Auto uses each app's approved list."}
+          </small>
+        </section>
+      )}
 
       <div className="model-menu-list" role="menu">
         {host.models.length === 0 && <p className="empty-models">No models configured</p>}
@@ -974,7 +1022,9 @@ export function ModelMenu() {
                   {voice && <span>Open voice conversation</span>}
                   {loaded && <span className="model-state running">Running</span>}
                   {cachedLoaded && <span className="model-state cached">Last seen</span>}
-                  {selected && <span className="model-state selected">Selected</span>}
+                  {host.pinned_model_id === model.id
+                    ? <span className="model-state selected">Pinned</span>
+                    : selected && !host.pinned_model_id && <span className="model-state selected">Selected</span>}
                 </small>
               </span>
               <span className="model-indicators" aria-hidden="true">

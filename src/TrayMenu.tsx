@@ -691,10 +691,10 @@ export function TrayMenu() {
                   ›
                 </span>
               </button>
-              <button className="host-availability" role="switch" aria-label={`${host.display_name} used by Auto`}
+              <button className="host-availability" role="switch" aria-label={`${host.display_name} serves requests`}
                 aria-checked={host.available !== false}
                 disabled={host.connection === "offline" || availabilityBusy !== null || (host.routing_version ?? 0) < 2}
-                title="Off: Auto does not use this machine. Models you pick still load and run."
+                title="Off: this machine takes no requests, even for a pinned model. You can still load a model by hand."
                 onClick={async () => {
                   setAvailabilityBusy(host.id);
                   try {

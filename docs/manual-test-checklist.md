@@ -19,8 +19,9 @@ Keep prompts short and avoid changing more than one routing dimension per step.
 2. Send a short streamed prompt. Verify the loaded approved model wins over a
    preferred but cold model and the tray reports the actual last assignment.
 3. Turn that host Off during a reply. Confirm the reply finishes, the model then
-   unloads, and the next Auto request uses the other eligible host. A pinned
-   request to the Off host must load its model and answer.
+   unloads, and the next Auto request uses the other eligible host. A request that
+   names a model on the Off host must fail clearly, or run on another On host that has
+   the same profile.
 4. Leave another model loaded on an approved host. Confirm Auto cannot replace
    it. Repeat with an unapproved tools model, insufficient context, and an image
    sent to a text-only model; none may be selected.

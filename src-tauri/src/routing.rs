@@ -23,6 +23,7 @@ pub const CLIENTS: &[&str] = &[
 /// Clients defined only in `fleet.json` (`routing.clients`). They have no launch or
 /// setup integration; they exist to give a program its own Auto list.
 pub const MAX_CONFIG_CLIENTS: usize = 32;
+pub const MAX_MODEL_GROUPS: usize = 32;
 /// Internal client labels of direct `/v1` requests; never a routing policy.
 const RESERVED_CLIENT_NAMES: &[&str] = &["openai"];
 
@@ -95,6 +96,18 @@ pub struct ClientPolicy {
     /// Temperature used when a request sends none (only with the switch on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// On a pinned machine, use its pinned chat model in place of the listed one.
+    /// Off ignores pins, for work that needs its own models whatever is pinned.
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub follow_pins: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for ClientPolicy {
@@ -108,11 +121,12 @@ impl Default for ClientPolicy {
             reasoning_effort: None,
             allow_request_temperature: false,
             temperature: None,
+            follow_pins: true,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RoutingConfig {
     /// Host-qualified profiles explicitly allowed to yield to interactive work.
     #[serde(default)]
@@ -121,6 +135,39 @@ pub struct RoutingConfig {
     pub models: Vec<ApprovedModel>,
     #[serde(default)]
     pub clients: BTreeMap<String, ClientPolicy>,
+    /// Model names that any client may request: each lists the profiles that serve
+    /// it, and Auto picks a machine that is On.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_groups: BTreeMap<String, Vec<ApprovedModel>>,
+    /// Try a machine pinned to a model before every unpinned machine. Off leaves
+    /// pinned machines in their listed place.
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub pins_first: bool,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            reclaimable_models: Vec::new(),
+            models: Vec::new(),
+            clients: BTreeMap::new(),
+            model_groups: BTreeMap::new(),
+            pins_first: true,
+        }
+    }
+}
+
+/// The chat model a pinned machine must use instead of `model_id`. Document
+/// readers, embeddings and other background models are not affected by a pin.
+fn pinned_instead<'a>(host: &'a crate::domain::HostStatus, model_id: &str) -> Option<&'a str> {
+    let pinned = host.pinned_model_id.as_deref()?;
+    let chat = |id: &str| {
+        host.models
+            .iter()
+            .any(|m| m.id == id && m.is_manual_chat_model())
+            && !host.reclaim.models.iter().any(|m| m == id)
+    };
+    (pinned != model_id && chat(pinned) && chat(model_id)).then_some(pinned)
 }
 
 impl RoutingConfig {
@@ -129,6 +176,65 @@ impl RoutingConfig {
             .get(canonical_client(client))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The model group a request names, if any.
+    pub fn requested_group(&self, body: &[u8]) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Named {
+            model: Option<String>,
+        }
+        if self.model_groups.is_empty() {
+            return None;
+        }
+        let name = serde_json::from_slice::<Named>(body).ok()?.model?;
+        self.model_groups.contains_key(&name).then_some(name)
+    }
+
+    /// This configuration with `client`'s list resolved for one request: the
+    /// requested group's models, or its own list with pinned machines applied. A
+    /// group names a model, so a pin never swaps another model into it.
+    pub fn resolved(&self, client: &str, group: Option<&str>, snapshot: &FleetSnapshot) -> Self {
+        let mut policy = self.policy(client);
+        let models = match group {
+            Some(name) => {
+                policy.mode = RouteMode::Auto;
+                policy.follow_pins = true;
+                self.model_groups.get(name).cloned().unwrap_or_default()
+            }
+            None => {
+                let listed = policy.models.take().unwrap_or_else(|| self.models.clone());
+                if policy.follow_pins {
+                    let mut seen = HashSet::new();
+                    let own = listed.clone();
+                    listed
+                        .into_iter()
+                        .map(|mut entry| {
+                            let pinned = entry.model.split_once('/').and_then(|(id, model)| {
+                                let host = snapshot.hosts.iter().find(|h| h.id == id)?;
+                                pinned_instead(host, model).map(|pin| format!("{id}/{pin}"))
+                            });
+                            if let Some(model) = pinned {
+                                if let Some(own) = own.iter().find(|e| e.model == model) {
+                                    entry.tools = own.tools;
+                                }
+                                entry.model = model;
+                            }
+                            entry
+                        })
+                        .filter(|entry| seen.insert(entry.model.clone()))
+                        .collect()
+                } else {
+                    listed
+                }
+            }
+        };
+        policy.models = Some(models);
+        let mut config = self.clone();
+        config
+            .clients
+            .insert(canonical_client(client).to_owned(), policy);
+        config
     }
 
     /// A built-in harness, or a client defined in `routing.clients`.
@@ -198,8 +304,24 @@ impl RoutingConfig {
                 return Err("Concurrent request limit must be between 1 and 64".into());
             }
         }
+        if self.model_groups.len() > MAX_MODEL_GROUPS {
+            return Err(format!("Define at most {MAX_MODEL_GROUPS} model names"));
+        }
+        for name in self.model_groups.keys() {
+            let valid = name.len() <= 64
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+            if !valid || name == "agentrelay" {
+                return Err(format!(
+                    "Model names use 1-64 lowercase letters, digits, dots, dashes or underscores, starting with a letter: {name}"
+                ));
+            }
+        }
         for models in std::iter::once(&self.models)
             .chain(self.clients.values().filter_map(|p| p.models.as_ref()))
+            .chain(self.model_groups.values())
         {
             if models.len() > 128 {
                 return Err("Approve at most 128 models per list".into());
@@ -451,11 +573,16 @@ struct Rank {
     short_of: Option<u32>,
 }
 
+/// A background model whose machine runs a foreground model. Only that machine can
+/// say when the foreground model yields, and it counts how long the work has waited.
+const WAITS_FOR_FOREGROUND: u8 = 4;
+
 fn candidate_rank(
     entry: &ApprovedModel,
     snapshot: &FleetSnapshot,
     needs: &Requirements,
     previous: Option<&str>,
+    follow_pins: bool,
 ) -> Result<Rank, String> {
     let Some((host_id, model_id)) = entry.model.split_once('/') else {
         return Err("invalid host/model identifier".into());
@@ -501,6 +628,9 @@ fn candidate_rank(
         ));
     }
     let short_of = (context < needs.context).then_some(context);
+    if let Some(pinned) = pinned_instead(host, model_id).filter(|_| follow_pins) {
+        return Err(format!("machine pinned to {pinned}"));
+    }
     // A side model loads beside whatever chat model the host runs; it neither
     // waits for nor displaces it. Its own slots are checked when reserved.
     if model.is_side_model() {
@@ -526,6 +656,19 @@ fn candidate_rank(
             .loaded_model_id
             .as_ref()
             .is_some_and(|id| host.reclaim.models.contains(id));
+    if host.routing_version >= crate::fleet::PIN_ROUTING_VERSION
+        && host.reclaim.models.iter().any(|m| m == model_id)
+        && !loaded
+        && !background_only
+        && !host.reclaim.auto_idle
+        && host.reclaim.lent_until_ms.is_none()
+        && host.loaded_model_id.is_some()
+    {
+        return Ok(Rank {
+            tier: WAITS_FOR_FOREGROUND,
+            short_of,
+        });
+    }
     if host.reclaim.models.contains(&model_id.to_owned()) && host.reclaim.reserved {
         return Err("background model reserved for interactive use".into());
     }
@@ -597,7 +740,8 @@ pub fn lend_borrowers(
                 .model
                 .split_once('/')
                 .is_some_and(|(h, _)| h != host_id)
-                && candidate_rank(entry, snapshot, &needs, None).is_ok()
+                && candidate_rank(entry, snapshot, &needs, None, policy.follow_pins)
+                    .is_ok_and(|rank| rank.tier < WAITS_FOR_FOREGROUND)
         });
         for entry in &models {
             let Some((host, model)) = entry.model.split_once('/') else {
@@ -625,6 +769,42 @@ pub fn lend_borrowers(
     Ok(lent)
 }
 
+/// The machine that serves a request naming `host_id/model_id`. A machine that is
+/// Off or offline serves nothing; another On machine with the same profile ID takes
+/// its requests, unless it is pinned to a different chat model.
+pub fn named_host<'a>(
+    snapshot: &'a FleetSnapshot,
+    host_id: &str,
+    model_id: &str,
+) -> Result<&'a crate::domain::HostStatus, (&'static str, String)> {
+    let named = snapshot
+        .hosts
+        .iter()
+        .find(|h| h.id == host_id)
+        .ok_or_else(|| ("unknown_host", format!("unknown fleet host: {host_id}")))?;
+    let on =
+        |h: &crate::domain::HostStatus| h.available && h.connection != ConnectionState::Offline;
+    if on(named) {
+        return Ok(named);
+    }
+    if let Some(other) = snapshot.hosts.iter().find(|h| {
+        on(h) && h.models.iter().any(|m| m.id == model_id) && pinned_instead(h, model_id).is_none()
+    }) {
+        return Ok(other);
+    }
+    Err(if named.connection == ConnectionState::Offline {
+        ("host_offline", format!("{} is offline", named.display_name))
+    } else {
+        (
+            "host_unavailable",
+            format!(
+                "{} is Off. Turn it on in Agent Relay to use {model_id}",
+                named.display_name
+            ),
+        )
+    })
+}
+
 /// Manual mode follows the machine, not a saved model. The harness's saved
 /// `host/model` route names the machine; that machine's selected model serves it,
 /// falling back to the saved profile when the machine reports no selection
@@ -645,9 +825,10 @@ pub fn manual_target(snapshot: &FleetSnapshot, saved: &str) -> Result<String, St
     }
     let known = |id: &&str| host.models.iter().any(|m| m.id == *id);
     let model = host
-        .selected_model_id
+        .pinned_model_id
         .as_deref()
         .filter(known)
+        .or_else(|| host.selected_model_id.as_deref().filter(known))
         .or_else(|| Some(saved_model).filter(known))
         .ok_or_else(|| {
             format!(
@@ -687,15 +868,28 @@ pub fn candidates(
     let approved = policy.models.as_ref().unwrap_or(&config.models);
     let mut eligible = Vec::new();
     for (index, entry) in approved.iter().enumerate() {
-        if let Ok(rank) = candidate_rank(entry, snapshot, needs, previous) {
+        if let Ok(rank) = candidate_rank(entry, snapshot, needs, previous, policy.follow_pins) {
             eligible.push((rank, index, entry.model.clone()));
         }
     }
     let short = |rank: &Rank| rank.short_of.map(std::cmp::Reverse);
+    // A pin is the user's own choice, so it outranks Auto's preferences.
+    let unpinned = |model: &str| {
+        !(config.pins_first
+            && policy.follow_pins
+            && model.split_once('/').is_some_and(|(id, model)| {
+                snapshot
+                    .hosts
+                    .iter()
+                    .any(|h| h.id == id && h.pinned_model_id.as_deref() == Some(model))
+            }))
+    };
     if policy.prefer_order {
-        eligible.sort_by_key(|(rank, index, _)| (short(rank), *index, rank.tier));
+        eligible
+            .sort_by_key(|(rank, index, model)| (unpinned(model), short(rank), *index, rank.tier));
     } else {
-        eligible.sort_by_key(|(rank, index, _)| (short(rank), rank.tier, *index));
+        eligible
+            .sort_by_key(|(rank, index, model)| (unpinned(model), short(rank), rank.tier, *index));
     }
     eligible.into_iter().map(|(_, _, model)| model).collect()
 }
@@ -714,7 +908,7 @@ pub fn context_overflow(
     approved
         .iter()
         .filter(|entry| {
-            candidate_rank(entry, snapshot, needs, None)
+            candidate_rank(entry, snapshot, needs, None, policy.follow_pins)
                 .is_err_and(|reason| reason.contains(CONTEXT_BELOW))
         })
         .filter_map(|entry| {
@@ -765,7 +959,7 @@ pub fn ineligible_reasons(
         .iter()
         .take(8)
         .filter_map(|entry| {
-            candidate_rank(entry, snapshot, needs, None)
+            candidate_rank(entry, snapshot, needs, None, policy.follow_pins)
                 .err()
                 .map(|reason| format!("{}: {reason}", entry.model))
         })
@@ -788,7 +982,7 @@ pub fn rejection_message(
         .iter()
         .take(8)
         .filter_map(|entry| {
-            candidate_rank(entry, snapshot, needs, None)
+            candidate_rank(entry, snapshot, needs, None, policy.follow_pins)
                 .err()
                 .map(|reason| format!("{}: {reason}", entry.model))
         })
@@ -978,12 +1172,12 @@ mod tests {
             model: "desktop/text".into(),
             tools: true,
         };
-        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_ok());
+        assert!(candidate_rank(&entry, &snapshot, &needs, None, true).is_ok());
         // A stale request count must not refuse it; the host re-checks.
         snapshot.hosts[0].active_requests = 1;
-        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_ok());
+        assert!(candidate_rank(&entry, &snapshot, &needs, None, true).is_ok());
         snapshot.hosts[0].reclaim.lent_until_ms = None;
-        assert!(candidate_rank(&entry, &snapshot, &needs, None).is_err());
+        assert!(candidate_rank(&entry, &snapshot, &needs, None, true).is_err());
     }
 
     fn fixture() -> (RoutingConfig, FleetSnapshot, Requirements) {
@@ -1020,6 +1214,7 @@ mod tests {
             ],
             clients: BTreeMap::new(),
             reclaimable_models: vec![],
+            ..RoutingConfig::default()
         };
         let needs = Requirements {
             capability: ProfileCapability::Chat,
@@ -1086,6 +1281,210 @@ mod tests {
         // A peer that predates side models would displace the chat model.
         snapshot.hosts[0].routing_version = 6;
         assert!(candidates(&config, "recall_docling", &snapshot, &needs, None).is_empty());
+    }
+
+    /// Desktop runs qwen, the laptop has qwen and gemma and is pinned to gemma.
+    fn pinned_fixture() -> (RoutingConfig, FleetSnapshot, Requirements) {
+        let (config, _, needs) = fixture();
+        let mut snapshot = manual_fixture();
+        let laptop = snapshot
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == "laptop")
+            .unwrap();
+        laptop.pinned_model_id = Some("gemma".into());
+        (config, snapshot, needs)
+    }
+
+    #[test]
+    fn auto_uses_the_pinned_model_of_a_machine_and_skips_it_when_off() {
+        let (config, mut snapshot, needs) = pinned_fixture();
+        let choices = |snapshot: &FleetSnapshot| {
+            let resolved = config.resolved("openbot", None, snapshot);
+            candidates(&resolved, "openbot", snapshot, &needs, None)
+        };
+        // The pin outranks the unpinned machine, listed first or not.
+        assert_eq!(choices(&snapshot), ["laptop/gemma", "desktop/qwen"]);
+        let mut listed_order = config.clone();
+        listed_order.pins_first = false;
+        let resolved = listed_order.resolved("openbot", None, &snapshot);
+        assert_eq!(
+            candidates(&resolved, "openbot", &snapshot, &needs, None),
+            ["desktop/qwen", "laptop/gemma"]
+        );
+        // Off, asleep or occupied, the pinned machine falls back to the other one.
+        for change in [
+            (|h| h.available = false) as fn(&mut crate::domain::HostStatus),
+            |h| h.connection = ConnectionState::Offline,
+            |h| h.loaded_model_id = Some("qwen".into()),
+        ] {
+            let mut unusable = snapshot.clone();
+            change(&mut unusable.hosts[1]);
+            assert_eq!(choices(&unusable), ["desktop/qwen"]);
+        }
+        // The model someone loaded by hand serves the bots once it is the pin.
+        snapshot.hosts[0].available = false;
+        snapshot.hosts[1].loaded_model_id = Some("gemma".into());
+        assert_eq!(choices(&snapshot), ["laptop/gemma"]);
+        snapshot.hosts[1].available = false;
+        assert!(choices(&snapshot).is_empty());
+        snapshot.hosts[1].available = true;
+        snapshot.hosts[1].pinned_model_id = None;
+        snapshot.hosts[1].loaded_model_id = None;
+        assert_eq!(choices(&snapshot), ["laptop/qwen"]);
+        // A pin to a profile that no longer exists changes nothing.
+        snapshot.hosts[1].pinned_model_id = Some("gone".into());
+        assert_eq!(choices(&snapshot), ["laptop/qwen"]);
+    }
+
+    #[test]
+    fn a_client_that_ignores_pins_keeps_its_own_models() {
+        let (mut config, snapshot, needs) = pinned_fixture();
+        config.clients.insert(
+            "recall_text".into(),
+            ClientPolicy {
+                mode: RouteMode::Auto,
+                follow_pins: false,
+                ..ClientPolicy::default()
+            },
+        );
+        let resolved = config.resolved("recall_text", None, &snapshot);
+        assert_eq!(
+            candidates(&resolved, "recall_text", &snapshot, &needs, None),
+            ["desktop/qwen", "laptop/qwen"]
+        );
+    }
+
+    #[test]
+    fn a_pin_leaves_background_models_alone() {
+        let (mut config, mut snapshot, mut needs) = pinned_fixture();
+        let laptop = &mut snapshot.hosts[1];
+        let mut ocr = laptop.models[0].clone();
+        ocr.id = "ocr".into();
+        laptop.models.push(ocr);
+        laptop.reclaim.models = vec!["ocr".into()];
+        laptop.routing_version = crate::fleet::PIN_ROUTING_VERSION;
+        config.models = vec![ApprovedModel {
+            model: "laptop/ocr".into(),
+            tools: false,
+        }];
+        needs.tools = false;
+        let resolved = config.resolved("recall_ocr", None, &snapshot);
+        assert_eq!(
+            candidates(&resolved, "recall_ocr", &snapshot, &needs, None),
+            ["laptop/ocr"]
+        );
+        // With the pinned model loaded, the machine is still asked, so that it can
+        // count the wait and free itself. An older one never starts counting.
+        let laptop = &mut snapshot.hosts[1];
+        laptop.loaded_model_id = Some("gemma".into());
+        laptop.reclaim.reserved = true;
+        assert_eq!(
+            candidates(&resolved, "recall_ocr", &snapshot, &needs, None),
+            ["laptop/ocr"]
+        );
+        snapshot.hosts[1].routing_version = 7;
+        assert!(candidates(&resolved, "recall_ocr", &snapshot, &needs, None).is_empty());
+        snapshot.hosts[1].routing_version = crate::fleet::PIN_ROUTING_VERSION;
+        snapshot.hosts[1].available = false;
+        assert!(candidates(&resolved, "recall_ocr", &snapshot, &needs, None).is_empty());
+    }
+
+    #[test]
+    fn a_model_name_goes_to_any_machine_that_is_on_and_has_it() {
+        let (mut config, mut snapshot, needs) = pinned_fixture();
+        let entry = |model: &str| ApprovedModel {
+            model: model.into(),
+            tools: true,
+        };
+        config
+            .model_groups
+            .insert("gemma".into(), vec![entry("laptop/gemma")]);
+        config.model_groups.insert(
+            "qwen".into(),
+            vec![entry("laptop/qwen"), entry("desktop/qwen")],
+        );
+        config.validate().unwrap();
+        let named =
+            |name: &str| config.requested_group(format!(r#"{{"model":"{name}"}}"#).as_bytes());
+        assert_eq!(named("qwen").as_deref(), Some("qwen"));
+        assert_eq!(named("agentrelay"), None);
+        assert_eq!(config.requested_group(b"not json"), None);
+        let choices = |group: &str, snapshot: &FleetSnapshot| {
+            let resolved = config.resolved("mausbot", Some(group), snapshot);
+            candidates(&resolved, "mausbot", snapshot, &needs, None)
+        };
+        // Pinned to gemma, the laptop never answers for qwen.
+        assert_eq!(choices("qwen", &snapshot), ["desktop/qwen"]);
+        assert_eq!(choices("gemma", &snapshot), ["laptop/gemma"]);
+        snapshot.hosts[1].pinned_model_id = None;
+        snapshot.hosts[0].available = false;
+        assert_eq!(choices("qwen", &snapshot), ["laptop/qwen"]);
+
+        for bad in ["agentrelay", "Mistral", "host/model", ""] {
+            let mut config = config.clone();
+            config
+                .model_groups
+                .insert(bad.into(), vec![entry("desktop/qwen")]);
+            assert!(config.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pins_and_model_names_are_absent_from_saved_settings_until_used() {
+        let mut config = RoutingConfig::default();
+        config.clients.insert("pi".into(), ClientPolicy::default());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(saved.get("model_groups").is_none());
+        assert!(saved.get("pins_first").is_none());
+        assert!(saved["clients"]["pi"].get("follow_pins").is_none());
+        let read: RoutingConfig = serde_json::from_value(saved).unwrap();
+        assert!(read.clients["pi"].follow_pins);
+    }
+
+    #[test]
+    fn a_named_model_never_runs_on_a_machine_that_is_off() {
+        let (_, mut snapshot, _) = pinned_fixture();
+        let served = |snapshot: &FleetSnapshot, host: &str, model: &str| {
+            named_host(snapshot, host, model)
+                .map(|h| h.id.clone())
+                .map_err(|(code, _)| code)
+        };
+        snapshot.hosts[1].pinned_model_id = None;
+        assert_eq!(served(&snapshot, "laptop", "qwen").unwrap(), "laptop");
+        for change in [
+            (|h| h.available = false) as fn(&mut crate::domain::HostStatus),
+            |h| h.connection = ConnectionState::Offline,
+        ] {
+            let mut changed = snapshot.clone();
+            change(&mut changed.hosts[1]);
+            assert_eq!(served(&changed, "laptop", "qwen").unwrap(), "desktop");
+        }
+        snapshot.hosts[1].available = false;
+        assert_eq!(
+            served(&snapshot, "laptop", "gemma"),
+            Err("host_unavailable")
+        );
+        assert_eq!(served(&snapshot, "nowhere", "qwen"), Err("unknown_host"));
+        // The substitute is Off too, or pinned to another chat model.
+        snapshot.hosts[1].available = true;
+        snapshot.hosts[0].available = false;
+        snapshot.hosts[1].pinned_model_id = Some("gemma".into());
+        assert_eq!(
+            served(&snapshot, "desktop", "qwen"),
+            Err("host_unavailable")
+        );
+    }
+
+    #[test]
+    fn manual_uses_the_pin_before_the_last_loaded_model() {
+        let mut snapshot = manual_fixture();
+        snapshot.hosts[1].selected_model_id = Some("qwen".into());
+        snapshot.hosts[1].pinned_model_id = Some("gemma".into());
+        assert_eq!(
+            manual_target(&snapshot, "laptop/qwen").unwrap(),
+            "laptop/gemma"
+        );
     }
 
     fn manual_fixture() -> FleetSnapshot {

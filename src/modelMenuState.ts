@@ -24,7 +24,7 @@ export function getModelOptionState(
 }
 
 /**
- * The model a Manual harness gets on this machine: the machine's selection, or,
+ * The model a Manual harness gets on this machine: its pin, then its selection, or,
  * when the machine reports none, the harness's saved profile on that machine.
  * Mirrors the proxy's resolution so the menu shows what requests will use.
  */
@@ -36,7 +36,19 @@ export function machineModel(
   const find = (id: string | null | undefined) =>
     host.models.find((model) => model.id === id && usable(model)) ?? null;
   const [savedHost, savedModel] = savedRoute?.split("/", 2) ?? [];
-  return find(host.selected_model_id) ?? (savedHost === host.id ? find(savedModel) : null);
+  return find(host.pinned_model_id) ?? find(host.selected_model_id) ?? (savedHost === host.id ? find(savedModel) : null);
+}
+
+/** First peer protocol level that saves a pinned model. */
+const PIN_ROUTING_VERSION = 8;
+
+/** The chat models a machine can be pinned to; empty when it cannot save a pin. */
+export function pinnableModels(host: HostStatus): ModelProfile[] {
+  if ((host.routing_version ?? 0) < PIN_ROUTING_VERSION) return [];
+  const pool = (model: ModelProfile) => model.resource_pool || "default";
+  return host.models.filter((model) =>
+    model.kind === "text" && model.capabilities.includes("chat") && pool(model) === "default" &&
+    !host.reclaim?.models.includes(model.id));
 }
 
 /** Other Manual harnesses whose route names this machine. */
