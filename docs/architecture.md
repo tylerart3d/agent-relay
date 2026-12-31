@@ -380,3 +380,8 @@ Routing version 6 adds **lends** (`control/lend`, `control/lend-renew`,
 borrowers' models as background until that client, or a human, takes it back. Peers
 also report the last prompt-cache save and restore per profile (`kv_cache`). See
 [Lends](auto-routing.md#lends-routing-version-6).
+Routing version 9 (2.21.0) adds two optional fields to `control/reserve-auto`: `queued`
+lets a waiting normal request take the next slot first, and `make_room` unloads an idle
+chat model for a background model without the 3-minute wait. The host decides both under
+its own locks; `reclaim.can_make_room` reports that its chat model is unused. See
+[Queued work](auto-routing.md#queued-work-2210).

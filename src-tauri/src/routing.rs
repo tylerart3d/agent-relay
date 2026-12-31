@@ -143,6 +143,21 @@ pub struct RoutingConfig {
     /// pinned machines in their listed place.
     #[serde(default = "enabled", skip_serializing_if = "is_true")]
     pub pins_first: bool,
+    /// How long a request waits for queued background work to finish on a machine
+    /// before it is refused as busy.
+    #[serde(
+        default = "default_queued_work_wait",
+        skip_serializing_if = "is_default_queued_work_wait"
+    )]
+    pub queued_work_wait_seconds: u64,
+}
+
+fn default_queued_work_wait() -> u64 {
+    600
+}
+
+fn is_default_queued_work_wait(value: &u64) -> bool {
+    *value == default_queued_work_wait()
 }
 
 impl Default for RoutingConfig {
@@ -153,6 +168,7 @@ impl Default for RoutingConfig {
             clients: BTreeMap::new(),
             model_groups: BTreeMap::new(),
             pins_first: true,
+            queued_work_wait_seconds: default_queued_work_wait(),
         }
     }
 }
@@ -303,6 +319,9 @@ impl RoutingConfig {
             {
                 return Err("Concurrent request limit must be between 1 and 64".into());
             }
+        }
+        if !(30..=3600).contains(&self.queued_work_wait_seconds) {
+            return Err("The wait for queued work must be between 30 and 3600 seconds".into());
         }
         if self.model_groups.len() > MAX_MODEL_GROUPS {
             return Err(format!("Define at most {MAX_MODEL_GROUPS} model names"));
@@ -892,6 +911,188 @@ pub fn candidates(
             .sort_by_key(|(rank, index, model)| (unpinned(model), short(rank), rank.tier, *index));
     }
     eligible.into_iter().map(|(_, _, model)| model).collect()
+}
+
+/// The model that queued work may free a machine for: the first of `choices`, when
+/// every one of them waits for a chat model to leave its machine. Any other choice
+/// means that a machine can take the work without a swap.
+pub fn makes_room_for<'a>(
+    choices: &'a [String],
+    snapshot: &FleetSnapshot,
+    needs: &Requirements,
+) -> Option<&'a str> {
+    let waits = |model: &String| {
+        let entry = ApprovedModel {
+            model: model.clone(),
+            tools: true,
+        };
+        candidate_rank(&entry, snapshot, needs, None, false)
+            .is_ok_and(|rank| rank.tier == WAITS_FOR_FOREGROUND)
+    };
+    let first = choices.first()?;
+    choices.iter().all(waits).then_some(first.as_str())
+}
+
+/// Whether one machine could take a client's work now.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MachineReadiness {
+    pub host: String,
+    pub model: String,
+    pub ready: bool,
+    /// ready, busy, waits_for_chat_model, occupied, off, offline or not_supported.
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub needs_swap: bool,
+    /// Requests the model could take now, or once it is loaded.
+    pub slots: u32,
+    pub vision: bool,
+    pub context: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClientReadiness {
+    pub client: String,
+    pub ready: bool,
+    pub reason: Option<String>,
+    pub host: Option<String>,
+    pub model: Option<String>,
+    pub slots: u32,
+    pub vision: bool,
+    pub needs_swap: bool,
+    /// Seconds before asking again is useful; absent when ready.
+    pub retry_after: Option<u32>,
+    pub machines: Vec<MachineReadiness>,
+}
+
+/// Whether queued work of `client` would be served if it were sent now. Reads the
+/// snapshot only: nothing is loaded or reserved, so the request can still be refused.
+pub fn readiness(
+    config: &RoutingConfig,
+    client: &str,
+    snapshot: &FleetSnapshot,
+) -> ClientReadiness {
+    let mut result = ClientReadiness {
+        client: client.to_owned(),
+        ready: false,
+        reason: None,
+        host: None,
+        model: None,
+        slots: 0,
+        vision: false,
+        needs_swap: false,
+        retry_after: Some(30),
+        machines: Vec::new(),
+    };
+    if !config.knows_client(client) || config.policy(client).mode != RouteMode::Auto {
+        result.reason = Some("not an Auto client".into());
+        return result;
+    }
+    let resolved = config.resolved(client, None, snapshot);
+    let policy = resolved.policy(client);
+    let needs = Requirements {
+        capability: ProfileCapability::Chat,
+        vision: false,
+        tools: false,
+        context: policy.minimum_context,
+        min_context: policy.minimum_context,
+    };
+    let order = candidates(&resolved, client, snapshot, &needs, None);
+    let room = makes_room_for(&order, snapshot, &needs);
+    let mut machines: Vec<MachineReadiness> = policy
+        .models
+        .iter()
+        .flatten()
+        .filter_map(|entry| {
+            let (host_id, model_id) = entry.model.split_once('/')?;
+            let host = snapshot.hosts.iter().find(|h| h.id == host_id);
+            let model = host.and_then(|h| h.models.iter().find(|m| m.id == model_id));
+            let side = model.is_some_and(|m| m.is_side_model());
+            let total = model.and_then(|m| m.parallel_slots).unwrap_or(1).max(1);
+            let resident = host
+                .and_then(|h| h.loaded_model_id.as_deref())
+                .filter(|_| !side)
+                .filter(|id| {
+                    host.is_some_and(|h| {
+                        !h.models
+                            .iter()
+                            .any(|m| m.id == *id && m.is_independent_service())
+                    })
+                });
+            let mut slots = total;
+            let (state, reason) = match candidate_rank(entry, snapshot, &needs, None, true) {
+                Ok(rank) if rank.tier == WAITS_FOR_FOREGROUND => {
+                    if room == Some(entry.model.as_str())
+                        && host.is_some_and(|h| h.reclaim.can_make_room)
+                    {
+                        ("ready", None)
+                    } else {
+                        (
+                            "waits_for_chat_model",
+                            Some("the machine's chat model is in use or was just used".into()),
+                        )
+                    }
+                }
+                Ok(rank) if rank.tier == 3 => ("busy", Some("all slots are in use".into())),
+                Ok(_) => {
+                    if resident == Some(model_id) {
+                        slots = total.saturating_sub(host.map_or(0, |h| h.active_requests));
+                    }
+                    ("ready", None)
+                }
+                Err(reason) => {
+                    let state = match host {
+                        Some(h) if !h.available => "off",
+                        Some(h) if h.connection == ConnectionState::Offline => "offline",
+                        Some(_)
+                            if reason.starts_with("machine occupied")
+                                || reason.starts_with("GPU busy")
+                                || reason.starts_with("background model reserved") =>
+                        {
+                            "occupied"
+                        }
+                        _ => "not_supported",
+                    };
+                    (state, Some(reason))
+                }
+            };
+            let ready = state == "ready";
+            Some(MachineReadiness {
+                host: host_id.to_owned(),
+                model: entry.model.clone(),
+                ready,
+                state,
+                reason,
+                needs_swap: resident.is_some_and(|id| id != model_id),
+                slots: if ready { slots.max(1) } else { 0 },
+                vision: model
+                    .is_some_and(|m| m.capabilities.contains(&ProfileCapability::VisionInput)),
+                context: model.and_then(|m| m.context_length),
+            })
+        })
+        .collect();
+    // In the order Auto would try them; the others keep their listed place.
+    machines.sort_by_key(|m| {
+        let place = order.iter().position(|model| *model == m.model);
+        (!m.ready, place.unwrap_or(usize::MAX))
+    });
+    if let Some(first) = machines.first() {
+        result.ready = first.ready;
+        result.reason = first.reason.clone();
+        result.host = Some(first.host.clone());
+        result.model = Some(first.model.clone());
+        result.slots = first.slots;
+        result.vision = first.vision;
+        result.needs_swap = first.needs_swap;
+        result.retry_after = match first.state {
+            "ready" => None,
+            "busy" | "waits_for_chat_model" => Some(10),
+            _ => Some(30),
+        };
+    } else {
+        result.reason = Some("no models approved for this client".into());
+    }
+    result.machines = machines;
+    result
 }
 
 /// The largest context among approved models refused only because the request
@@ -2159,5 +2360,98 @@ mod tests {
             );
         }
         assert!(crowded.validate().unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn readiness_names_the_machine_and_what_it_would_swap() {
+        let (mut config, mut snapshot, _) = pinned_fixture();
+        for host in &mut snapshot.hosts {
+            let mut ocr = host.models[0].clone();
+            ocr.id = "ocr".into();
+            ocr.parallel_slots = Some(4);
+            host.models.push(ocr);
+            host.reclaim.models = vec!["ocr".into()];
+            host.routing_version = crate::fleet::ROUTING_VERSION;
+            host.loaded_model_id = None;
+        }
+        let entry = |model: &str| ApprovedModel {
+            model: model.into(),
+            tools: false,
+        };
+        let list = |models: Vec<ApprovedModel>| ClientPolicy {
+            mode: RouteMode::Auto,
+            models: Some(models),
+            minimum_context: 16_384,
+            prefer_order: true,
+            ..Default::default()
+        };
+        config.clients.insert(
+            "recall_ocr".into(),
+            list(vec![entry("laptop/ocr"), entry("desktop/ocr")]),
+        );
+        config
+            .clients
+            .insert("recall_text".into(), list(vec![entry("laptop/qwen")]));
+        let ocr = |snapshot: &FleetSnapshot| readiness(&config, "recall_ocr", snapshot);
+
+        // Both machines are free, so both can take work.
+        let both = ocr(&snapshot);
+        assert!(both.ready && !both.needs_swap && both.retry_after.is_none());
+        assert_eq!(both.model.as_deref(), Some("laptop/ocr"));
+        assert_eq!(both.slots, 4);
+        assert!(both.machines.iter().all(|m| m.ready));
+        // The reading list reports the pinned model.
+        let text = readiness(&config, "recall_text", &snapshot);
+        assert_eq!(text.model.as_deref(), Some("laptop/gemma"));
+
+        // A chat model on the laptop: the desktop takes the work without a swap.
+        snapshot.hosts[1].loaded_model_id = Some("gemma".into());
+        snapshot.hosts[1].reclaim.can_make_room = true;
+        let desktop = ocr(&snapshot);
+        assert_eq!(desktop.host.as_deref(), Some("desktop"));
+        assert!(desktop.ready && !desktop.needs_swap);
+        assert_eq!(desktop.machines[1].state, "waits_for_chat_model");
+
+        // The laptop is the only machine left, so it swaps once its model is unused.
+        snapshot.hosts[0].available = false;
+        let swap = ocr(&snapshot);
+        assert!(swap.ready && swap.needs_swap);
+        assert_eq!(swap.host.as_deref(), Some("laptop"));
+        assert_eq!(swap.machines[1].state, "off");
+        snapshot.hosts[1].reclaim.can_make_room = false;
+        let waits = ocr(&snapshot);
+        assert!(!waits.ready && waits.retry_after.is_some() && waits.slots == 0);
+        assert_eq!(waits.machines[0].state, "waits_for_chat_model");
+
+        // Slots in use count, and an unknown client is an answer, not an error.
+        snapshot.hosts[1].loaded_model_id = Some("ocr".into());
+        snapshot.hosts[1].active_requests = 3;
+        assert_eq!(ocr(&snapshot).slots, 1);
+        snapshot.hosts[1].active_requests = 4;
+        assert_eq!(ocr(&snapshot).machines[0].state, "busy");
+        snapshot.hosts[1].connection = ConnectionState::Offline;
+        assert_eq!(ocr(&snapshot).machines[0].state, "offline");
+        assert!(!readiness(&config, "nobody", &snapshot).ready);
+    }
+
+    #[test]
+    fn room_is_made_on_one_machine_and_only_when_no_other_can_serve() {
+        let (_, mut snapshot, needs) = pinned_fixture();
+        for host in &mut snapshot.hosts {
+            let mut ocr = host.models[0].clone();
+            ocr.id = "ocr".into();
+            host.models.push(ocr);
+            host.reclaim.models = vec!["ocr".into()];
+            host.routing_version = crate::fleet::ROUTING_VERSION;
+            host.loaded_model_id = Some("qwen".into());
+        }
+        let choices = ["desktop/ocr".to_owned(), "laptop/ocr".to_owned()];
+        let room = |snapshot: &FleetSnapshot| {
+            makes_room_for(&choices, snapshot, &needs).map(str::to_owned)
+        };
+        assert_eq!(room(&snapshot).as_deref(), Some("desktop/ocr"));
+        snapshot.hosts[1].loaded_model_id = None;
+        assert_eq!(room(&snapshot), None);
+        assert_eq!(makes_room_for(&[], &snapshot, &needs), None);
     }
 }

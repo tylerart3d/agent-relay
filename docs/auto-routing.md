@@ -182,8 +182,8 @@ content is stored or transferred, and KV caches are not portable between models.
 Affinity is a preference, not a guarantee that two bots always use separate hosts:
 a multi-slot host may accept both, or only one approved host may be available.
 
-When all eligible capacity is reserved, requests wait up to 30 seconds, retrying
-admission every 500 ms. A machine that is too slow to accept the connection counts
+When all eligible capacity is reserved, requests wait up to 30 seconds ([longer behind
+queued work](#queued-work-2210)), retrying admission every 500 ms. A machine that is too slow to accept the connection counts
 as busy here, so its requests wait too. The bounded queue holds at most 64 requests per initiating
 Relay. The tray shows **Waiting for a free model · N queued**; loopback
 `GET /api/v1/routing/waiting` exposes only aggregate counts by client. Saturation
@@ -384,6 +384,57 @@ Check memory first: on the M1 Max (64 GB), Qwen4 35B-A3B (34 GB) beside Granite
 Docling (3 GB idle, about 9 GB with 8 pages in flight) peaked at 44 GB wired with
 no swap, and the bot's warm first token went from 1.3 s to 3-3.7 s while Docling
 read pages.
+
+## Queued work (2.21.0)
+
+A program with a list of waiting work, such as recall, asks which machine can take the
+next task and marks its requests, so that chats go first.
+
+### Which machine is ready
+
+```text
+GET /api/v1/ready?client=recall_text&client=recall_ocr
+```
+
+```json
+{"clients": [{"client": "recall_text", "ready": true, "reason": null,
+  "host": "<host>", "model": "<host>/<model>", "slots": 1, "vision": true,
+  "needs_swap": false, "retry_after": null,
+  "machines": [{"host": "<host>", "model": "<host>/<model>", "ready": true,
+    "state": "ready", "reason": null, "needs_swap": false, "slots": 1,
+    "vision": true, "context": 131072}]}]}
+```
+
+- The call loads and reserves nothing. A request sent right after can still be refused.
+- `ready` describes a queued request (below). The top-level fields repeat the first
+  entry of `machines`, the one Auto would try first. Two ready machines can each take
+  a task.
+- `state` is `ready`, `busy`, `waits_for_chat_model`, `occupied`, `off`, `offline` or
+  `not_supported`. `needs_swap` says that another model has to leave the machine first.
+- `slots` is what the model could take now, or once it is loaded. For a side model it is
+  the profile's total.
+- `retry_after` is in seconds. A client that is unknown or not on Auto gets
+  `ready: false` with a reason. A missing or malformed name is 400.
+- Relay before 2.21.0 answers 404.
+
+### Marking a request
+
+`x-agentrelay-priority: background` marks an Auto request as queued work (`low` means the
+same). Relay removes the header before forwarding. Requests without it behave as before.
+
+- When a normal request has found the machine full, queued requests are refused there
+  until it got its slot or stopped asking for 2 seconds.
+- A normal request behind queued work waits up to `queued_work_wait_seconds` (in
+  `routing`, 30 to 3600, default 600) instead of 30 seconds. The client's own timeout can
+  still end it sooner.
+- Queued work is never cancelled for a normal request to the same model. A chat request
+  still takes a machine from a background model, as described above.
+- A queued request for a background model unloads an idle chat model at once instead of
+  after 3 minutes, when no other machine that is On can take it. Idle means no request
+  running or reserved, no hold or voice session, and nothing in the last 30 seconds. With
+  several such machines, only the first is asked.
+- A refused queued request always carries `Retry-After`; its prompt was not submitted.
+- The machine that runs the model needs routing version 9. An older one ignores the mark.
 
 ## Holds and model-guarded unload (2.10.0)
 
